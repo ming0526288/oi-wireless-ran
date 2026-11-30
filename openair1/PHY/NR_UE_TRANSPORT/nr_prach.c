@@ -62,8 +62,8 @@ int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t
   uint16_t rootSequenceIndex, prach_fmt_id, NCS, preamble_offset = 0;
   const uint16_t *prach_root_sequence_map;
   uint16_t preamble_shift = 0, preamble_index0, n_shift_ra, n_shift_ra_bar, d_start=INT16_MAX, numshift, N_ZC, u, offset, offset2, first_nonzero_root_idx;
-  c16_t prach[(4688 + 4 * 24576) * 2] __attribute__((aligned(32))) = {0};
-  int16_t prachF_tmp[(4688+4*24576)*4*2] __attribute__((aligned(32))) = {0};
+  c16_t prach[(4688 + 4 * 24576) * 2] __attribute__((aligned(32)));
+  int16_t prachF_tmp[(4688+4*24576)*4*2] __attribute__((aligned(32)));
 
   int Ncp = 0;
   int prach_start, prach_sequence_length, i, prach_len, dftlen, mu, kbar, K, n_ra_prb, k, prachStartSymbol, sample_offset_slot;
@@ -381,6 +381,17 @@ int32_t generate_nr_prach(PHY_VARS_NR_UE *ue, uint8_t gNB_id, int frame, uint8_t
   default:
     AssertFatal(1==0,"sample rate %f MHz not supported for numerology %d\n", fp->samples_per_subframe / 1000.0, mu);
   }
+
+  // The IDFT reads dftlen complex bins. The time-domain buffer holds the prefix
+  // and at most four repeats for a long preamble or twelve for a short one.
+  const int max_repeats = prach_sequence_length == 0 ? 4 : 12;
+  const size_t time_bytes = (Ncp + max_repeats * dftlen) * sizeof(*prach);
+  memset(prach, 0, min(time_bytes, sizeof(prach)));
+#ifdef PRACH_WRITE_OUTPUT_DEBUG
+  memset(prachF, 0, sizeof(prachF_tmp));
+#else
+  memset(prachF, 0, 2 * dftlen * sizeof(*prachF));
+#endif
 
   #ifdef NR_PRACH_DEBUG
     LOG_I(PHY, "PRACH [UE %d] Ncp %d, dftlen %d \n", Mod_id, Ncp, dftlen);
