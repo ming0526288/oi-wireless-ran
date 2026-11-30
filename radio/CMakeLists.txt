@@ -33,6 +33,12 @@ if(OAI_SIMU)
   add_subdirectory(rfsimulator)
 endif()
 
+add_boolean_option(OAI_VRTSIM OFF "Activate OAI's virtual real-time radio driver" OFF)
+if(OAI_VRTSIM)
+  add_subdirectory(../common/utils/shm_iq_channel shm_iq_channel)
+  add_subdirectory(vrtsim)
+endif()
+
 add_boolean_option(OAI_USRP OFF "Activate OAI's USRP driver" OFF)
 if(OAI_USRP)
   add_subdirectory(USRP)
