@@ -19,6 +19,7 @@
  *      contact@openairinterface.org
  */
 
+#define _GNU_SOURCE
 #include "PHY/TOOLS/tools_defs.h"
 #include "system.h"
 #include <sys/socket.h>
@@ -37,6 +38,7 @@
 #include <sys/epoll.h>
 #include <netdb.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/un.h>
 #include <sys/socket.h>
 #include <linux/limits.h>
@@ -78,6 +80,7 @@ typedef enum { ROLE_SERVER = 1, ROLE_CLIENT } role;
      {"taps-socket",            "External taps (unsupported by this port)\n", 0, .strptr = &taps_socket, .defstrval = NULL, TYPE_STRING, 0}, \
      {"num_ues",                "Number of UE slots (server only)\n", 0, .iptr = &vrtsim_state->num_ues,        .defintval = 1,                  TYPE_INT,    0}, \
      {"ue_id",                  "UE slot index 0..num_ues-1 (client only)\n", 0, .iptr = &vrtsim_state->ue_id, .defintval = 0,                  TYPE_INT,    0}, \
+     {"ue_cpu",                 "CPU for the UE streaming thread, or -1 to retain its affinity\n", 0, .iptr = &vrtsim_state->ue_cpu, .defintval = -1, TYPE_INT, 0}, \
   };
 // clang-format on
 
@@ -100,7 +103,6 @@ typedef struct {
   int tx_ant;
   int rx_ant;
   int tx_offset;
-  int rx_offset;
 } ue_conf_t;
 
 typedef struct {
@@ -121,13 +123,13 @@ typedef struct {
   // Multi-UE support
   int num_ues;
   int ue_id;
+  int ue_cpu;
 
   ue_conf_t ue_conf[MAX_NUM_UES];
   ue_conf_t ue;
 
   // Totals
   int total_ul_streams;
-  int total_dl_streams;
   sample_t *ul_combine_buffer;
   size_t ul_combine_buffer_len;
 } vrtsim_state_t;
@@ -275,31 +277,26 @@ static void parse_ue_config(vrtsim_state_t *vrtsim_state)
   }
 }
 
-static void compute_ue_antenna_offsets(vrtsim_state_t *vrtsim_state)
+static void configure_uplink_streams(vrtsim_state_t *vrtsim_state)
 {
   int tx_offset = 0;
-  int rx_offset = 0;
 
   for (int i = 0; i < vrtsim_state->num_ues; i++) {
     vrtsim_state->ue_conf[i].tx_offset = tx_offset;
-    vrtsim_state->ue_conf[i].rx_offset = rx_offset;
 
     LOG_I(HW,
-          "VRTSIM: UE %d - TX: %d antennas (offset %d), RX: %d antennas (offset %d)\n",
+          "VRTSIM: UE %d - TX: %d antennas (offset %d), RX: %d antennas\n",
           i,
           vrtsim_state->ue_conf[i].tx_ant,
           tx_offset,
-          vrtsim_state->ue_conf[i].rx_ant,
-          rx_offset);
+          vrtsim_state->ue_conf[i].rx_ant);
 
     tx_offset += vrtsim_state->ue_conf[i].tx_ant;
-    rx_offset += vrtsim_state->ue_conf[i].rx_ant;
   }
 
   vrtsim_state->total_ul_streams = tx_offset;
-  vrtsim_state->total_dl_streams = rx_offset;
 
-  LOG_I(HW, "VRTSIM: Total streams - UL: %d, DL: %d\n", vrtsim_state->total_ul_streams, vrtsim_state->total_dl_streams);
+  LOG_I(HW, "VRTSIM: %d uplink streams and one shared downlink stream\n", vrtsim_state->total_ul_streams);
 }
 
 static int vrtsim_connect(openair0_device *device)
@@ -311,10 +308,9 @@ static int vrtsim_connect(openair0_device *device)
     AssertFatal(device->openair0_cfg->tx_num_channels == 1 && device->openair0_cfg->rx_num_channels == 1,
                 "This VRTSIM port requires one gNB TX and one gNB RX antenna\n");
     parse_ue_config(vrtsim_state);
-    compute_ue_antenna_offsets(vrtsim_state);
+    configure_uplink_streams(vrtsim_state);
 
-    vrtsim_state->channel = shm_td_iq_channel_create(
-        vrtsim_state->shm_channel_name, vrtsim_state->total_ul_streams, vrtsim_state->total_dl_streams);
+    vrtsim_state->channel = shm_td_iq_channel_create(vrtsim_state->shm_channel_name, 1, vrtsim_state->total_ul_streams);
     size_t max_nsamps = 7680 * 2;
     vrtsim_state->ul_combine_buffer = calloc_or_fail(max_nsamps, sizeof(sample_t));
     vrtsim_state->ul_combine_buffer_len = max_nsamps;
@@ -334,6 +330,16 @@ static int vrtsim_connect(openair0_device *device)
     vrtsim_state->run_timing_thread = true;
     threadCreate(&vrtsim_state->timing_thread, vrtsim_timing_job, vrtsim_state, "vrtsim_timing", -1, OAI_PRIORITY_RT_MAX);
   } else {
+    const int cpu = vrtsim_state->ue_cpu;
+    AssertFatal(cpu >= -1 && cpu < CPU_SETSIZE, "Invalid VRTSIM UE CPU %d\n", cpu);
+    if (cpu >= 0) {
+      cpu_set_t affinity;
+      CPU_ZERO(&affinity);
+      CPU_SET(cpu, &affinity);
+      const int ret = pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity);
+      AssertFatal(ret == 0, "VRTSIM could not select UE CPU %d: %s\n", cpu, strerror(ret));
+      LOG_I(HW, "VRTSIM: UE %d streaming thread on CPU %d\n", vrtsim_state->ue_id, cpu);
+    }
     client_info_t client_info = client_read_info(vrtsim_state->connection_descriptor);
     AssertFatal(client_info.num_ues > 0 && client_info.num_ues <= MAX_NUM_UES, "Server did not publish valid num_ues\n");
     AssertFatal(vrtsim_state->ue_id >= 0 && vrtsim_state->ue_id < client_info.num_ues, "ue_id %d outside [0, %d)\n", vrtsim_state->ue_id, client_info.num_ues);
@@ -352,13 +358,12 @@ static int vrtsim_connect(openair0_device *device)
                 device->openair0_cfg[0].rx_num_channels);
 
     LOG_I(HW,
-          "VRTSIM: UE %d/%d - %dx%d antennas, UL offset=%d, DL offset=%d\n",
+          "VRTSIM: UE %d/%d - %dx%d antennas, UL offset=%d\n",
           vrtsim_state->ue_id,
           client_info.num_ues,
           vrtsim_state->ue.tx_ant,
           vrtsim_state->ue.rx_ant,
-          vrtsim_state->ue.tx_offset,
-          vrtsim_state->ue.rx_offset);
+          vrtsim_state->ue.tx_offset);
     vrtsim_state->channel = shm_td_iq_channel_connect(vrtsim_state->shm_channel_name, 10);
     vrtsim_state->last_received_sample = shm_td_iq_channel_get_current_sample(vrtsim_state->channel);
   }
@@ -414,19 +419,12 @@ static int vrtsim_write(openair0_device *device,
       int global_ul_ant = vrtsim_state->ue.tx_offset + aatx;
       vrtsim_write_internal(vrtsim_state, timestamp, (c16_t *)samplesVoid[aatx], nsamps, global_ul_ant);
     }
-    return nsamps;
   } else {
     AssertFatal(nbAnt == 1, "Multi-TX gNB not yet supported in multi-UE no-chanmod mode\n");
-    for (int u = 0; u < vrtsim_state->num_ues; u++) {
-      int rx_offset = vrtsim_state->ue_conf[u].rx_offset;
-      int num_rx_ant = vrtsim_state->ue_conf[u].rx_ant;
-      for (int aarx = 0; aarx < num_rx_ant; aarx++) {
-        int global_dl_ant = rx_offset + aarx;
-        vrtsim_write_internal(vrtsim_state, timestamp, (c16_t *)samplesVoid[0], nsamps, global_dl_ant);
-      }
-    }
-    return nsamps;
+    // All clients receive the same waveform in direct mode. Receive reads do not consume it.
+    vrtsim_write_internal(vrtsim_state, timestamp, (c16_t *)samplesVoid[0], nsamps, 0);
   }
+  return nsamps;
 }
 
 static int vrtsim_read(openair0_device *device, openair0_timestamp *ptimestamp, void **samplesVoid, int nsamps, int nbAnt)
@@ -479,6 +477,8 @@ static int vrtsim_read(openair0_device *device, openair0_timestamp *ptimestamp, 
           } else if (ret == CHANNEL_ERROR_TOO_EARLY) {
             vrtsim_state->rx_early += 1;
           }
+          if (ret != CHANNEL_NO_ERROR)
+            continue;
           int16_t *out = (int16_t *)samplesVoid[aarx];
           int16_t *in  = (int16_t *)vrtsim_state->ul_combine_buffer;
           for (int i = 0; i < nsamps * 2; i++) {
@@ -495,22 +495,24 @@ static int vrtsim_read(openair0_device *device, openair0_timestamp *ptimestamp, 
       } else if (ret == CHANNEL_ERROR_TOO_EARLY) {
         vrtsim_state->rx_early += 1;
       }
+      if (ret != CHANNEL_NO_ERROR)
+        memset(samplesVoid[0], 0, nsamps * sizeof(sample_t));
       for (int aarx = 1; aarx < nbAnt; aarx++) {
         if (samplesVoid[aarx] != NULL)
           memcpy(samplesVoid[aarx], samplesVoid[0], nsamps * sizeof(sample_t));
       }
     }
   } else {
-    for (int aarx = 0; aarx < nbAnt; aarx++) {
-      int global_dl_ant = vrtsim_state->ue.rx_offset + aarx;
-      int ret =
-          shm_td_iq_channel_rx(vrtsim_state->channel, vrtsim_state->last_received_sample, nsamps, global_dl_ant, samplesVoid[aarx]);
-      if (ret == CHANNEL_ERROR_TOO_LATE) {
-        vrtsim_state->rx_samples_late += nsamps;
-      } else if (ret == CHANNEL_ERROR_TOO_EARLY) {
-        vrtsim_state->rx_early += 1;
-      }
+    int ret = shm_td_iq_channel_rx(vrtsim_state->channel, vrtsim_state->last_received_sample, nsamps, 0, samplesVoid[0]);
+    if (ret == CHANNEL_ERROR_TOO_LATE) {
+      vrtsim_state->rx_samples_late += nsamps;
+    } else if (ret == CHANNEL_ERROR_TOO_EARLY) {
+      vrtsim_state->rx_early += 1;
     }
+    if (ret != CHANNEL_NO_ERROR)
+      memset(samplesVoid[0], 0, nsamps * sizeof(sample_t));
+    for (int aarx = 1; aarx < nbAnt; aarx++)
+      memcpy(samplesVoid[aarx], samplesVoid[0], nsamps * sizeof(sample_t));
   }
   vrtsim_state->rx_samples_total += nsamps;
   *ptimestamp = vrtsim_state->last_received_sample;

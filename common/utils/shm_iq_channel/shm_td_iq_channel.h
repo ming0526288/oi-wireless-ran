@@ -26,6 +26,7 @@
 #include <semaphore.h>
 
 #define SHM_MAGIC_NUMBER 0x12345678
+#define SHM_TD_IQ_RING_SAMPLES (30720 * 14 * 20)
 
 /**
  * ShmTdIqChannel is a shared memory bidirectional time domain IQ channel with a single clock
@@ -91,6 +92,7 @@ IQChannelErrorType shm_td_iq_channel_tx(ShmTDIQChannel *channel,
 
 /**
  * @brief Receive iq data from the channel
+ * Samples whose timestamps were not written in the current ring cycle are zero.
  *
  * @param channel The ShmTDIQChannel structure.
  * @param timestamp The timestamp for which to get the RX IQ data slot.

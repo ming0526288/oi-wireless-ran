@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -33,34 +34,47 @@
 #include "utils.h"
 #include "common/utils/threadPool/thread-pool.h"
 
-#define CIRCULAR_BUFFER_SIZE (30720 * 14 * 20)
+#define CIRCULAR_BUFFER_SIZE SHM_TD_IQ_RING_SAMPLES
+#define IQ_PAGE_SIZE 1024
+#define IQ_PAGE_COUNT (CIRCULAR_BUFFER_SIZE / IQ_PAGE_SIZE)
+
+_Static_assert(CIRCULAR_BUFFER_SIZE % IQ_PAGE_SIZE == 0, "IQ pages must divide the ring size");
 
 typedef struct {
-  int magic;
+  pthread_mutex_t mutex;
+  // Zero marks an unwritten page. Each write records its absolute page number plus one.
+  uint64_t written_page[IQ_PAGE_COUNT];
+  sample_t samples[CIRCULAR_BUFFER_SIZE];
+} IQStream;
+
+typedef struct {
+  atomic_int magic;
   int num_antennas_tx;
   int num_antennas_rx;
-  uint64_t timestamp;
+  atomic_uint_fast64_t timestamp;
   pthread_mutex_t mutex;
   pthread_cond_t cond;
+  IQStream streams[];
 } ShmTDIQChannelData;
 
 typedef struct ShmTDIQChannel_s {
   IQChannelType type;
   ShmTDIQChannelData *data;
   char name[256];
-  sample_t *tx_iq_data;
-  sample_t *rx_iq_data;
   bool abort;
 } ShmTDIQChannel;
+
+static size_t mapped_size(int tx_streams, int rx_streams)
+{
+  return sizeof(ShmTDIQChannelData) + (tx_streams + rx_streams) * sizeof(IQStream);
+}
 
 ShmTDIQChannel *shm_td_iq_channel_create(const char *name, int num_tx_ant, int num_rx_ant)
 {
   // Create shared memory segment
-  int fd = shm_open(name, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+  int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, S_IRUSR | S_IWUSR);
   AssertFatal(fd != -1, "shm_open failed: %s\n", strerror(errno));
-  size_t tx_buffer_size = CIRCULAR_BUFFER_SIZE * sizeof(sample_t) * num_tx_ant;
-  size_t rx_buffer_size = CIRCULAR_BUFFER_SIZE * sizeof(sample_t) * num_rx_ant;
-  size_t total_size = sizeof(ShmTDIQChannelData) + tx_buffer_size + rx_buffer_size;
+  size_t total_size = mapped_size(num_tx_ant, num_rx_ant);
 
   // Set the size of the shared memory segment
   int res = ftruncate(fd, total_size);
@@ -76,8 +90,6 @@ ShmTDIQChannel *shm_td_iq_channel_create(const char *name, int num_tx_ant, int n
   shm_ptr->num_antennas_rx = num_rx_ant;
   ShmTDIQChannel *channel = calloc_or_fail(1, sizeof(ShmTDIQChannel));
   strncpy(channel->name, name, sizeof(channel->name) - 1);
-  channel->tx_iq_data = (sample_t *)(shm_ptr + 1);
-  channel->rx_iq_data = channel->tx_iq_data + tx_buffer_size / sizeof(sample_t);
   channel->data = shm_ptr;
   channel->type = IQ_CHANNEL_TYPE_SERVER;
   pthread_mutexattr_t mutex_attr;
@@ -96,9 +108,17 @@ ShmTDIQChannel *shm_td_iq_channel_create(const char *name, int num_tx_ant, int n
 
   ret = pthread_mutex_init(&shm_ptr->mutex, &mutex_attr);
   AssertFatal(ret == 0, "pthread_mutex_init() failed: errno %d, %s\n", errno, strerror(errno));
+  ret = pthread_mutexattr_setrobust(&mutex_attr, PTHREAD_MUTEX_ROBUST);
+  AssertFatal(ret == 0, "pthread_mutexattr_setrobust() failed: %s\n", strerror(ret));
+  for (int i = 0; i < num_tx_ant + num_rx_ant; i++) {
+    ret = pthread_mutex_init(&shm_ptr->streams[i].mutex, &mutex_attr);
+    AssertFatal(ret == 0, "pthread_mutex_init() for IQ stream %d failed: %s\n", i, strerror(ret));
+  }
+  pthread_mutexattr_destroy(&mutex_attr);
 
   ret = pthread_cond_init(&shm_ptr->cond, &cond_attr);
   AssertFatal(ret == 0, "pthread_cond_init() failed: errno %d, %s\n", errno, strerror(errno));
+  pthread_condattr_destroy(&cond_attr);
 
   shm_ptr->magic = SHM_MAGIC_NUMBER;
   close(fd);
@@ -130,91 +150,102 @@ ShmTDIQChannel *shm_td_iq_channel_connect(const char *name, int timeout_in_secon
 
   ShmTDIQChannel *channel = calloc_or_fail(1, sizeof(ShmTDIQChannel));
   channel->data = shm_ptr;
-  channel->tx_iq_data = (sample_t *)(shm_ptr + 1);
-  size_t tx_buffer_size = CIRCULAR_BUFFER_SIZE * sizeof(sample_t) * channel->data->num_antennas_tx;
-  channel->rx_iq_data = channel->tx_iq_data + tx_buffer_size / sizeof(sample_t);
   channel->type = IQ_CHANNEL_TYPE_CLIENT;
   while (shm_ptr->magic != SHM_MAGIC_NUMBER) {
     printf("Waiting for server to initialize shared memory\n");
     sleep(1);
   }
+  AssertFatal(total_size == mapped_size(shm_ptr->num_antennas_tx, shm_ptr->num_antennas_rx), "Incompatible IQ channel layout\n");
   close(fd);
   return channel;
 }
 
-IQChannelErrorType shm_td_iq_channel_tx(ShmTDIQChannel *channel,
-                                        uint64_t timestamp,
-                                        uint64_t num_samples,
-                                        int antenna,
-                                        const sample_t *tx_iq_data)
+static IQStream *get_stream(ShmTDIQChannel *channel, bool transmit, int antenna)
 {
   ShmTDIQChannelData *data = channel->data;
-  // timestamp in the past
-  uint64_t current_time = data->timestamp;
-  if (timestamp < current_time) {
-    return CHANNEL_ERROR_TOO_LATE;
-  }
-  // timestamp is too far in the future
-  if (timestamp - current_time + num_samples >= CIRCULAR_BUFFER_SIZE) {
-    return CHANNEL_ERROR_TOO_EARLY;
-  }
+  const bool downlink = (channel->type == IQ_CHANNEL_TYPE_SERVER) == transmit;
+  const int stream_count = downlink ? data->num_antennas_tx : data->num_antennas_rx;
+  AssertFatal(antenna >= 0 && antenna < stream_count, "Invalid IQ stream %d of %d\n", antenna, stream_count);
+  return &data->streams[antenna + (downlink ? 0 : data->num_antennas_tx)];
+}
 
-  sample_t *base_ptr;
-  if (channel->type == IQ_CHANNEL_TYPE_CLIENT) {
-    base_ptr = channel->rx_iq_data + antenna * CIRCULAR_BUFFER_SIZE;
-  } else {
-    base_ptr = channel->tx_iq_data + antenna * CIRCULAR_BUFFER_SIZE;
+static void lock_stream(IQStream *stream)
+{
+  int ret = pthread_mutex_lock(&stream->mutex);
+  if (ret == EOWNERDEAD) {
+    memset(stream->written_page, 0, sizeof(stream->written_page));
+    ret = pthread_mutex_consistent(&stream->mutex);
   }
+  AssertFatal(ret == 0, "IQ stream lock failed: %s\n", strerror(ret));
+}
 
-  uint64_t first_sample = timestamp % CIRCULAR_BUFFER_SIZE;
-  uint64_t last_sample = first_sample + num_samples - 1;
-  if (last_sample >= CIRCULAR_BUFFER_SIZE) {
-    size_t num_samples_first_copy = CIRCULAR_BUFFER_SIZE - first_sample;
-    memcpy(base_ptr + first_sample, tx_iq_data, num_samples_first_copy * sizeof(sample_t));
-    memcpy(base_ptr, tx_iq_data + num_samples_first_copy, (num_samples - num_samples_first_copy) * sizeof(sample_t));
+IQChannelErrorType shm_td_iq_channel_tx(ShmTDIQChannel *channel,
+                                       uint64_t timestamp,
+                                       uint64_t num_samples,
+                                       int antenna,
+                                       const sample_t *iq_data)
+{
+  IQStream *stream = get_stream(channel, true, antenna);
+  lock_stream(stream);
+  const uint64_t now = channel->data->timestamp;
+  IQChannelErrorType result = CHANNEL_NO_ERROR;
+  if (timestamp < now) {
+    result = CHANNEL_ERROR_TOO_LATE;
+  } else if (timestamp - now >= CIRCULAR_BUFFER_SIZE || num_samples >= CIRCULAR_BUFFER_SIZE - (timestamp - now)) {
+    result = CHANNEL_ERROR_TOO_EARLY;
   } else {
-    memcpy(base_ptr + first_sample, tx_iq_data, num_samples * sizeof(sample_t));
+    while (num_samples > 0) {
+      const uint64_t absolute_page = timestamp / IQ_PAGE_SIZE;
+      const size_t page = absolute_page % IQ_PAGE_COUNT;
+      const size_t offset = timestamp % IQ_PAGE_SIZE;
+      const size_t count = num_samples < IQ_PAGE_SIZE - offset ? num_samples : IQ_PAGE_SIZE - offset;
+      sample_t *dst = &stream->samples[page * IQ_PAGE_SIZE];
+      if (stream->written_page[page] != absolute_page + 1) {
+        if (count != IQ_PAGE_SIZE)
+          memset(dst, 0, IQ_PAGE_SIZE * sizeof(*dst));
+        stream->written_page[page] = absolute_page + 1;
+      }
+      memcpy(dst + offset, iq_data, count * sizeof(*dst));
+      timestamp += count;
+      iq_data += count;
+      num_samples -= count;
+    }
   }
-  return CHANNEL_NO_ERROR;
+  mutexunlock(stream->mutex);
+  return result;
 }
 
 IQChannelErrorType shm_td_iq_channel_rx(ShmTDIQChannel *channel,
-                                        uint64_t timestamp,
-                                        uint64_t num_samples,
-                                        int antenna,
-                                        sample_t *tx_iq_data)
+                                       uint64_t timestamp,
+                                       uint64_t num_samples,
+                                       int antenna,
+                                       sample_t *iq_data)
 {
-  ShmTDIQChannelData *data = channel->data;
-  // timestamp in the future
-  uint64_t current_time = data->timestamp;
-  if (timestamp > current_time) {
-    return CHANNEL_ERROR_TOO_EARLY;
-  }
-  // timestamp is too far in the past
-  if (current_time - timestamp >= CIRCULAR_BUFFER_SIZE) {
-    return CHANNEL_ERROR_TOO_LATE;
-  }
-
-  sample_t *base_ptr;
-  if (channel->type == IQ_CHANNEL_TYPE_CLIENT) {
-    base_ptr = channel->tx_iq_data + antenna * CIRCULAR_BUFFER_SIZE;
+  IQStream *stream = get_stream(channel, false, antenna);
+  lock_stream(stream);
+  const uint64_t now = channel->data->timestamp;
+  IQChannelErrorType result = CHANNEL_NO_ERROR;
+  if (timestamp > now || num_samples > now - timestamp) {
+    result = CHANNEL_ERROR_TOO_EARLY;
+  } else if (now - timestamp >= CIRCULAR_BUFFER_SIZE) {
+    result = CHANNEL_ERROR_TOO_LATE;
   } else {
-    base_ptr = channel->rx_iq_data + antenna * CIRCULAR_BUFFER_SIZE;
+    while (num_samples > 0) {
+      const uint64_t absolute_page = timestamp / IQ_PAGE_SIZE;
+      const size_t page = absolute_page % IQ_PAGE_COUNT;
+      const size_t offset = timestamp % IQ_PAGE_SIZE;
+      const size_t count = num_samples < IQ_PAGE_SIZE - offset ? num_samples : IQ_PAGE_SIZE - offset;
+      if (stream->written_page[page] == absolute_page + 1)
+        memcpy(iq_data, &stream->samples[page * IQ_PAGE_SIZE + offset], count * sizeof(*iq_data));
+      else
+        memset(iq_data, 0, count * sizeof(*iq_data));
+      timestamp += count;
+      iq_data += count;
+      num_samples -= count;
+    }
   }
-
-  uint64_t first_sample = timestamp % CIRCULAR_BUFFER_SIZE;
-  uint64_t last_sample = first_sample + num_samples - 1;
-  if (last_sample >= CIRCULAR_BUFFER_SIZE) {
-    size_t num_samples_first_copy = CIRCULAR_BUFFER_SIZE - first_sample;
-    memcpy(tx_iq_data, base_ptr + first_sample, num_samples_first_copy * sizeof(sample_t));
-    memcpy(tx_iq_data + num_samples_first_copy, base_ptr, (num_samples - num_samples_first_copy) * sizeof(sample_t));
-    memset(base_ptr + first_sample, 0, num_samples_first_copy * sizeof(sample_t));
-    memset(base_ptr, 0, (num_samples - num_samples_first_copy) * sizeof(sample_t));
-  } else {
-    memcpy(tx_iq_data, base_ptr + first_sample, num_samples * sizeof(sample_t));
-    memset(base_ptr + first_sample, 0, num_samples * sizeof(sample_t));
-  }
-  return CHANNEL_NO_ERROR;
+  mutexunlock(stream->mutex);
+  return result;
 }
 
 void shm_td_iq_channel_produce_samples(ShmTDIQChannel *channel, size_t num_samples)
@@ -293,9 +324,7 @@ bool shm_td_iq_channel_is_aborted(const ShmTDIQChannel *channel)
 void shm_td_iq_channel_destroy(ShmTDIQChannel *channel)
 {
   ShmTDIQChannelData *data = channel->data;
-  size_t tx_buffer_size = CIRCULAR_BUFFER_SIZE * sizeof(sample_t) * data->num_antennas_tx;
-  size_t rx_buffer_size = CIRCULAR_BUFFER_SIZE * sizeof(sample_t) * data->num_antennas_rx;
-  size_t total_size = sizeof(ShmTDIQChannelData) + tx_buffer_size + rx_buffer_size;
+  size_t total_size = mapped_size(data->num_antennas_tx, data->num_antennas_rx);
   if (channel->type == IQ_CHANNEL_TYPE_SERVER) {
     munmap(data, total_size);
     shm_unlink(channel->name);

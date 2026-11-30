@@ -33,18 +33,61 @@
 void server(void);
 int client(void);
 
+static int test_ring_wraparound(void)
+{
+  char name[64];
+  snprintf(name, sizeof(name), "/vrtsim-wraparound-%ld", (long)getpid());
+  ShmTDIQChannel *server_chan = shm_td_iq_channel_create(name, 2, 1);
+  const uint64_t offset = 1234;
+  const sample_t old_samples[] = {1, 2, 3, 4};
+  const sample_t current = 42;
+  const sample_t zero[4] = {0};
+  sample_t readback[4];
+  int errors = shm_td_iq_channel_tx(server_chan, offset, 4, 1, old_samples) != CHANNEL_NO_ERROR;
+
+  shm_td_iq_channel_produce_samples(server_chan, SHM_TD_IQ_RING_SAMPLES);
+  const uint64_t next_cycle = SHM_TD_IQ_RING_SAMPLES + offset;
+  errors += shm_td_iq_channel_tx(server_chan, next_cycle + 1, 1, 0, &current) != CHANNEL_NO_ERROR;
+  shm_td_iq_channel_produce_samples(server_chan, offset + 4);
+
+  ShmTDIQChannel *late_client = shm_td_iq_channel_connect(name, 1);
+  errors += shm_td_iq_channel_rx(late_client, next_cycle, 4, 1, readback) != CHANNEL_NO_ERROR;
+  errors += memcmp(readback, zero, sizeof(readback)) != 0;
+  const sample_t expected[4] = {0, 42, 0, 0};
+  errors += shm_td_iq_channel_rx(late_client, next_cycle, 4, 0, readback) != CHANNEL_NO_ERROR;
+  errors += memcmp(readback, expected, sizeof(readback)) != 0;
+  ShmTDIQChannel *second_reader = shm_td_iq_channel_connect(name, 1);
+  errors += shm_td_iq_channel_rx(second_reader, next_cycle, 4, 0, readback) != CHANNEL_NO_ERROR;
+  errors += memcmp(readback, expected, sizeof(readback)) != 0;
+  shm_td_iq_channel_destroy(second_reader);
+
+  // A single write can cross the physical end of the shared ring.
+  const uint64_t seam = 2 * (uint64_t)SHM_TD_IQ_RING_SAMPLES - 2;
+  errors += shm_td_iq_channel_tx(late_client, seam, 4, 0, old_samples) != CHANNEL_NO_ERROR;
+  shm_td_iq_channel_produce_samples(server_chan, seam + 4 - (next_cycle + 4));
+  errors += shm_td_iq_channel_rx(server_chan, seam, 4, 0, readback) != CHANNEL_NO_ERROR;
+  errors += memcmp(readback, old_samples, sizeof(readback)) != 0;
+
+  shm_td_iq_channel_destroy(late_client);
+  shm_td_iq_channel_destroy(server_chan);
+  printf("IQ ring wraparound: %s (%d errors)\n", errors ? "FAIL" : "PASS", errors);
+  return errors ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
 enum { MODE_SERVER, MODE_CLIENT, MODE_FORK };
 int main(int argc, char *argv[])
 {
   int mode = MODE_FORK;
   if (argc == 2) {
-    if (strcmp(argv[1], "server") == 0) {
+    if (strcmp(argv[1], "--wraparound") == 0) {
+      return test_ring_wraparound();
+    } else if (strcmp(argv[1], "server") == 0) {
       mode = MODE_SERVER;
     } else if (strcmp(argv[1], "client") == 0) {
       mode = MODE_CLIENT;
     }
   } else if (argc > 2) {
-    printf("Usage: %s [server|client]\n", argv[0]);
+    printf("Usage: %s [server|client|--wraparound]\n", argv[0]);
     return 1;
   }
   switch (mode) {
