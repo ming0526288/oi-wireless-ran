@@ -1,20 +1,20 @@
 # VRTSIM 仿真命令
 
-分支 `oi-wireless-ran-vrtsim` 从 `oi-wireless-ran` 原始 RAN 代码建立。VRTSIM 用共享内存在同一台 Linux 主机上的 gNB 与 UE 之间传递 I/Q 采样。`timescale=1.0` 表示仿真采样按现实时间推进，能观察到主机收发处理跟不上采样时钟的情况。本配置使用直通信道，适合先检查协议链路和主机实时处理。信道衰落、遮挡和硬件效应需用其他信道模型或真机验证。
+分支 `oi-wireless-ran-vrtsim-base` 将 VRTSIM 接入 `latency-gate0-100MHz-base` 的 100 MHz 门限 0 基线。VRTSIM 用共享内存在同一台 Linux 主机上的 gNB 与 UE 之间传递 I/Q 采样。`timescale=1.0` 表示仿真采样按现实时间推进，能观察到主机收发处理跟不上采样时钟的情况。本配置使用直通信道，适合先检查协议链路和主机实时处理。信道衰落、遮挡和硬件效应需用其他信道模型或真机验证。
 
 ## 下载和编译
 
 ```bash
 cd ~/oiwireless
-git clone --depth 1 --single-branch -b oi-wireless-ran-vrtsim https://github.com/ming0526288/oi-wireless-ran.git oi-wireless-ran-vrtsim
-cd oi-wireless-ran-vrtsim
+git clone --depth 1 --single-branch -b oi-wireless-ran-vrtsim-base https://github.com/ming0526288/oi-wireless-ran.git oi-wireless-ran-vrtsim-base
+cd oi-wireless-ran-vrtsim-base
 CCACHE_DISABLE=1 cmake -S . -B cmake_targets/ran_build/build -G Ninja \
   -DOAI_VRTSIM=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
 CCACHE_DISABLE=1 cmake --build cmake_targets/ran_build/build \
   --target nr-softmodem nr-uesoftmodem vrtsim ldpc dfts params_libconfig -j 8
 ```
 
-本机已有 `~/oiwireless/oi-wireless-ran-vrtsim` 时，直接进入目录编译。编译沿用原项目依赖，包括 `asn1c`、Ninja 和 CMake。
+本机已有 `~/oiwireless/oi-wireless-ran-vrtsim-base` 时，直接进入目录编译。编译沿用原项目依赖，包括 `asn1c`、Ninja 和 CMake。
 
 ## 终端 1 · 核心网
 
@@ -28,21 +28,21 @@ cd ~/oiwireless/oiwireless-5gc-deploy
 ## 终端 2 · 基站
 
 ```bash
-cd ~/oiwireless/oi-wireless-ran-vrtsim/cmake_targets/ran_build/build
-sudo ./nr-softmodem -O ../../../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb1.sa.band261.fr2.66PRB.5slot.vrtsim.conf \
+cd ~/oiwireless/oi-wireless-ran-vrtsim-base/cmake_targets/ran_build/build
+sudo OAI_RESEARCH_PROBE_POLICY=residual ./nr-softmodem -O ../../../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb1.sa.band261.fr2.66PRB.5slot.100MHz.gate0.vrtsim.conf \
   --sa --device.name vrtsim --vrtsim.role server --vrtsim.timescale 1.0 \
   --vrtsim.connection_descriptor /tmp/oi-vrtsim-261-01.desc \
   --vrtsim.shm_channel_name oi-vrtsim-261-01
 ```
 
-等待 `libvrtsim.so` 加载和基站 RF 就绪。两端都使用 `--device.name vrtsim`，RFsim 的 `--rfsim` 和服务器地址参数只用于原 RFsim 命令。这里的 27.54756 GHz、n261、100 MHz、120 kHz、66 PRB、`D D D S U` 延续原无线参数。专用 `.vrtsim.conf` 去掉了真实射频中频，并把 RU 频段设为 n261。
+等待 `libvrtsim.so` 加载和基站 RF 就绪。两端都使用 `--device.name vrtsim`，RFsim 的 `--rfsim` 和服务器地址参数只用于原 RFsim 命令。这里的 27.54756 GHz、n261、100 MHz、120 kHz、66 PRB、`D D D S U` 延续基线无线参数。`residual` 启用空闲探测后置。专用 `.vrtsim.conf` 去掉了真实射频中频，并把 RU 频段设为 n261。
 
 ## 终端 3 · UE
 
 首次启动前，给本轮 UE 建一个独立网络命名空间，避免同机用户面绕过仿真链路。
 
 ```bash
-cd ~/oiwireless/oi-wireless-ran-vrtsim/cmake_targets/ran_build/build
+cd ~/oiwireless/oi-wireless-ran-vrtsim-base/cmake_targets/ran_build/build
 sudo ip netns add oi-vrt-ue1
 sudo ip -n oi-vrt-ue1 link set lo up
 sudo ip netns exec oi-vrt-ue1 bash --noprofile --norc
@@ -73,6 +73,6 @@ sudo ip netns exec oi-vrt-ue1 ping -I oaitun_ue1 -c 20 -i 0.05 -s 56 172.11.200.
 
 ## 多 UE 与信道范围
 
-多 UE 入口沿用 OAI 的 `--vrtsim.num_ues N`（基站）和 `--vrtsim.ue_id 0` 到 `N-1`（各 UE）。每台 UE 还需各自的订户配置和网络命名空间。代码限制基站为一发一收，每台 UE 一发。多 UE 的联合接入和性能需单独测量。
+三 UE 时，在基站命令加入 `--vrtsim.num_ues 3`。三台 UE 各开一个终端，使用独立的网络命名空间和在核心网登记的三份不同订户配置，分别传入 `--vrtsim.ue_id 0`、`1`、`2`。三端共享基站的描述文件和共享内存名。代码限制基站为一发一收、每台 UE 一发。
 
 本分支从 OAI 上游 `fa72a30bf4` 移植实时采样和多 UE 共享内存代码，适配本仓库的射频设备接口。当前版本仅支持 I/Q 直通。`chanmod`、CIRDB 与外部 taps 不适用于这份移植。
