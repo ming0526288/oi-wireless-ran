@@ -397,6 +397,8 @@ typedef struct fhstate_s {
 #define WRITE_QUEUE_SZ 20
 typedef struct {
   bool initDone;
+  bool writer_clears_samples;
+  bool next_timestamp_valid;
   pthread_mutex_t mutex_write;
   pthread_mutex_t mutex_store;
   openair0_timestamp nextTS;

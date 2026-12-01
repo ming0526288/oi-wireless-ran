@@ -588,6 +588,7 @@ __attribute__((__visibility__("default"))) int device_init(openair0_device *devi
   device->trx_write_func = vrtsim_write;
   device->trx_read_func = vrtsim_read;
 
+  device->reOrder.writer_clears_samples = vrtsim_state->role == ROLE_CLIENT;
   device->type = RFSIMULATOR;
   device->openair0_cfg = &openair0_cfg[0];
   device->priv = vrtsim_state;
