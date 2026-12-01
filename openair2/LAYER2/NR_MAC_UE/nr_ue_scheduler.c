@@ -1595,6 +1595,13 @@ int nr_ue_pusch_scheduler(const NR_UE_MAC_INST_t *mac,
 
   }
 
+  if (!is_nr_UL_slot(mac->tdd_UL_DL_ConfigurationCommon, *slot_tx, mac->frame_type)) {
+    LOG_W(NR_MAC,
+          "[%04d.%02d] Discarding PUSCH grant for non-UL slot %04d.%02d (k2 %ld, delta %d)\n",
+          current_frame, current_slot, *frame_tx, *slot_tx, k2, delta);
+    return -1;
+  }
+
   LOG_D(NR_MAC, "[%04d.%02d] UL transmission in [%04d.%02d] (k2 %ld delta %d)\n", current_frame, current_slot, *frame_tx, *slot_tx, k2, delta);
 
   return 0;
