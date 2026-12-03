@@ -75,6 +75,7 @@ static bool ul_opt_trace;
 static unsigned ul_probe_percent;
 static unsigned ul_due_percent;
 static unsigned ul_jitter_percent;
+static unsigned ul_cooldown_percent;
 static unsigned ul_window_scale;
 static unsigned ul_gap_max;
 static unsigned ul_debt_alpha_percent;
@@ -1840,18 +1841,19 @@ static unsigned ul_env_uint(const char *name, unsigned fallback, unsigned low, u
 static void init_ul_probe_policy(void)
 {
   const char *policy = getenv("OAI_RESEARCH_PROBE_POLICY");
-  const char *const policies[] = {"legacy", "residual", "fair_rr", "budget_aware", "fair_rr_v2", "budget_v2"};
+  const char *const policies[] = {"legacy", "residual", "fair_rr", "budget_aware", "fair_rr_v2", "budget_v2", "budget_v21"};
   if (!policy)
     policy = policies[UL_PROBE_LEGACY];
   unsigned index = 0;
   while (index < sizeof(policies) / sizeof(policies[0]) && strcmp(policy, policies[index]) != 0)
     ++index;
   AssertFatal(index < sizeof(policies) / sizeof(policies[0]),
-              "OAI_RESEARCH_PROBE_POLICY must be legacy, residual, fair_rr, budget_aware, fair_rr_v2 or budget_v2\n");
+              "OAI_RESEARCH_PROBE_POLICY must be legacy, residual, fair_rr, budget_aware, fair_rr_v2, budget_v2 or budget_v21\n");
   probe_policy = index;
+  const bool budget_v21 = probe_policy == UL_PROBE_BUDGET_V21;
   ul_debt_prb = ul_env_uint("OAI_RESEARCH_UL_DEBT_PRB", 0, 0, 2);
   ul_opt_trace = ul_env_uint("OAI_RESEARCH_UL_OPT_TRACE", 0, 0, 1);
-  ul_probe_percent = ul_env_uint("OAI_RESEARCH_UL_PROBE_PCT", 25, 0, 100);
+  ul_probe_percent = ul_env_uint("OAI_RESEARCH_UL_PROBE_PCT", budget_v21 ? 15 : 25, 0, 100);
   ul_window_scale = ul_env_uint("OAI_RESEARCH_UL_WINDOW_SCALE", 2, 1, 8);
   ul_gap_max = ul_env_uint("OAI_RESEARCH_UL_GAP_MAX", 4, 1, 1024);
   ul_debt_alpha_percent = ul_env_uint("OAI_RESEARCH_UL_DEBT_ALPHA_PCT", 50, 0, 1000);
@@ -1861,7 +1863,11 @@ static void init_ul_probe_policy(void)
   if (nr_ul_mac_v2_active()) {
     AssertFatal(!quest_private_hol(), "UL MAC V2 requires standard BSR (OAI_QUEST_HOL_BSR=0)\n");
     ul_due_percent = ul_env_uint("OAI_RESEARCH_UL_DUE_PCT", 80, 0, 100);
-    ul_jitter_percent = ul_env_uint("OAI_RESEARCH_UL_JITTER_PCT", 25, 10, 80);
+    ul_jitter_percent = ul_env_uint("OAI_RESEARCH_UL_JITTER_PCT", budget_v21 ? 50 : 25, 10, 80);
+    if (budget_v21) {
+      ul_cooldown_percent = ul_env_uint("OAI_RESEARCH_UL_COOLDOWN_PCT", 25, 0, 100);
+      LOG_I(NR_MAC, "[UL V2.1] cooldown=%u%%\n", ul_cooldown_percent);
+    }
     ul_age_alpha_percent = ul_env_uint("OAI_RESEARCH_UL_AGE_ALPHA_PCT_PER_MS", 4, 0, 20);
     LOG_I(NR_MAC, "[UL V2] due_budget=%u%% jitter_limit=%u%% age_alpha=%u%%/ms\n",
           ul_due_percent, ul_jitter_percent, ul_age_alpha_percent);
@@ -1996,7 +2002,8 @@ static void pf_ul(module_id_t module_id,
   
   struct ul_mac_opt_cell *cell = &nrmac->ul_mac_opt;
   const bool budgeted = probe_policy == UL_PROBE_BUDGET_AWARE;
-  const bool budget_v2 = probe_policy == UL_PROBE_BUDGET_V2;
+  const bool budget_v21 = probe_policy == UL_PROBE_BUDGET_V21;
+  const bool budget_v2 = probe_policy == UL_PROBE_BUDGET_V2 || budget_v21;
   const bool probe_v2 = probe_policy >= UL_PROBE_FAIR_RR_V2;
   const bool debt_v2 = ul_debt_prb == 2;
   const bool fair = probe_policy >= UL_PROBE_FAIR_RR;
@@ -2120,8 +2127,13 @@ static void pf_ul(module_id_t module_id,
         enum ul_probe_window window = UL_WINDOW_FALLBACK;
         if (budgeted || budget_v2) {
           const unsigned tick = sched_pusch->frame * slots + sched_pusch->slot;
-          window = budget_v2 ? ul_arrival_window_v2(opt, tick, MAX_FRAME_NUMBER * slots, ul_window_scale, ul_jitter_percent)
-                             : ul_arrival_window(opt, tick, MAX_FRAME_NUMBER * slots, ul_window_scale);
+          if (budget_v21)
+            window = ul_arrival_window_v21(opt, tick, MAX_FRAME_NUMBER * slots, ul_window_scale,
+                                          ul_jitter_percent, ul_cooldown_percent);
+          else if (budget_v2)
+            window = ul_arrival_window_v2(opt, tick, MAX_FRAME_NUMBER * slots, ul_window_scale, ul_jitter_percent);
+          else
+            window = ul_arrival_window(opt, tick, MAX_FRAME_NUMBER * slots, ul_window_scale);
           if (budget_v2 && ul_opt_trace && time_cpu && opt->interval_samples >= UL_INTERVAL_SAMPLES)
             step5_ul_observe(UL_V2_ESTIMATOR, UE->rnti, (uint32_t)(opt->interval * 1000),
                              ((uint32_t)(opt->jitter * 1000) << 2) | window);

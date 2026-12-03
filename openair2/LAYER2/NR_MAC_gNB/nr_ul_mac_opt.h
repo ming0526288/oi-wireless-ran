@@ -11,7 +11,8 @@
 #include <math.h>
 
 enum ul_probe_policy {
-  UL_PROBE_LEGACY, UL_PROBE_RESIDUAL, UL_PROBE_FAIR_RR, UL_PROBE_BUDGET_AWARE, UL_PROBE_FAIR_RR_V2, UL_PROBE_BUDGET_V2
+  UL_PROBE_LEGACY, UL_PROBE_RESIDUAL, UL_PROBE_FAIR_RR, UL_PROBE_BUDGET_AWARE,
+  UL_PROBE_FAIR_RR_V2, UL_PROBE_BUDGET_V2, UL_PROBE_BUDGET_V21
 };
 
 bool nr_ul_mac_v2_active(void);
@@ -150,6 +151,20 @@ static inline enum ul_probe_window ul_arrival_window_v2(const struct ul_mac_opt_
     return UL_WINDOW_FALLBACK;
   return elapsed >= ue->interval - early && elapsed <= ue->interval + late
            ? UL_WINDOW_DUE : UL_WINDOW_OUTSIDE;
+}
+
+static inline enum ul_probe_window ul_arrival_window_v21(const struct ul_mac_opt_ue *ue,
+                                                          unsigned tick, unsigned cycle, unsigned scale,
+                                                          unsigned jitter_percent, unsigned cooldown_percent)
+{
+  if (ue->interval_samples < UL_INTERVAL_SAMPLES || ue->jitter > fmin(12.0, ue->interval * jitter_percent / 100.0))
+    return UL_WINDOW_FALLBACK;
+  const double cooldown = fmin(8.0, ue->interval * cooldown_percent / 100.0);
+  const double late = fmin(ue->interval * 0.5, fmax(8.0, scale * ue->jitter));
+  const unsigned elapsed = ul_tick_delta(tick, ue->previous_rx, cycle);
+  if (elapsed > 2 * ue->interval + late)
+    return UL_WINDOW_FALLBACK;
+  return elapsed >= cooldown && elapsed <= ue->interval + late ? UL_WINDOW_DUE : UL_WINDOW_OUTSIDE;
 }
 
 static inline void ul_budget_next_round(struct ul_mac_opt_cell *cell, unsigned slots, unsigned percent)

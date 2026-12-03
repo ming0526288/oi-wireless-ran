@@ -30,6 +30,38 @@ static void test_estimator(void)
   assert(ul_arrival_window_v2(&ue, 172, cycle, 2, 25) == UL_WINDOW_FALLBACK);
 }
 
+static void test_v21_window(void)
+{
+  const unsigned cycle = 1024 * 80;
+  struct ul_mac_opt_ue ue = {.interval = 32, .previous_rx = cycle - 4, .interval_samples = UL_INTERVAL_SAMPLES};
+  assert(ul_arrival_window_v21(&ue, 3, cycle, 2, 50, 25) == UL_WINDOW_OUTSIDE);
+  assert(ul_arrival_window_v21(&ue, 4, cycle, 2, 50, 25) == UL_WINDOW_DUE);
+  assert(ul_arrival_window_v2(&ue, 4, cycle, 2, 50) == UL_WINDOW_OUTSIDE);
+  assert(ul_arrival_window_v21(&ue, 36, cycle, 2, 50, 25) == UL_WINDOW_DUE);
+  assert(ul_arrival_window_v21(&ue, 37, cycle, 2, 50, 25) == UL_WINDOW_OUTSIDE);
+  assert(ul_arrival_window_v21(&ue, 68, cycle, 2, 50, 25) == UL_WINDOW_OUTSIDE);
+  assert(ul_arrival_window_v21(&ue, 69, cycle, 2, 50, 25) == UL_WINDOW_FALLBACK);
+  ue.interval = 16;
+  ue.jitter = 8;
+  assert(ul_arrival_window_v21(&ue, 0, cycle, 2, 50, 25) == UL_WINDOW_DUE);
+  assert(ul_arrival_window_v21(&ue, 0, cycle, 2, 50, 30) == UL_WINDOW_OUTSIDE);
+  ue.jitter = 8.01;
+  assert(ul_arrival_window_v21(&ue, 4, cycle, 2, 50, 25) == UL_WINDOW_FALLBACK);
+  ue.interval = 160;
+  ue.jitter = 12.01;
+  assert(ul_arrival_window_v21(&ue, 4, cycle, 2, 50, 25) == UL_WINDOW_FALLBACK);
+  ue.interval_samples--;
+  ue.jitter = 0;
+  assert(ul_arrival_window_v21(&ue, 4, cycle, 2, 50, 25) == UL_WINDOW_FALLBACK);
+
+  struct ul_mac_opt_cell cell = {0};
+  ul_budget_next_round_v2(&cell, 2, 15, 80);
+  assert(cell.budget_limit == 5 && cell.due_limit == 26);
+  cell.budget_used = 5;
+  assert(!ul_probe_admitted(&cell, UL_WINDOW_FALLBACK));
+  assert(ul_probe_admitted(&cell, UL_WINDOW_DUE));
+}
+
 static void test_probe(void)
 {
   uint16_t mask[66];
@@ -91,6 +123,7 @@ static void test_bsr_age(void)
 int main(void)
 {
   test_estimator();
+  test_v21_window();
   test_probe();
   test_bsr_age();
   puts("V2 estimator, PRB reservation, budgets, probe ranking, BSR age and stable ordering passed");
