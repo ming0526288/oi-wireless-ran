@@ -235,13 +235,17 @@ static int handle_ue_context_drbs_setup(NR_UE_info_t *UE,
     for (int q = 0; q < drb->drb_info.flows_to_be_setup_length; ++q) {
       c.qos_config[q] = get_qos_config(&drb->drb_info.flows_mapped_to_drb[q].qos_params.qos_characteristics);
       prio = min(prio, c.qos_config[q].priority);
-      if (quest_private_hol()) {
+      const bool private_hol = quest_private_hol();
+      if (private_hol || nr_ul_mac_v2_active()) {
         const NR_QoS_config_t *qos = &c.qos_config[q];
         LOG_I(NR_MAC, "Step4 profile RNTI %04x DRB %d 5QI %d priority %d PDB_us %d\n",
-              UE->rnti, drb->drb_id, qos->fiveQI, qos->priority, RESEARCH_PDB_US);
-        AssertFatal(qos->fiveQI == RESEARCH_5QI && qos->priority == RESEARCH_PRIORITY,
-                    "Step4 requires a common 5QI 9 bearer and priority 90\n");
-        UE->research_rank_has_qos = true;
+              UE->rnti, drb->drb_id, qos->fiveQI, qos->priority,
+              qos->fiveQI == RESEARCH_5QI || private_hol ? RESEARCH_PDB_US : 0);
+        if (private_hol) {
+          AssertFatal(qos->fiveQI == RESEARCH_5QI && qos->priority == RESEARCH_PRIORITY,
+                      "Step4 requires a common 5QI 9 bearer and priority 90\n");
+          UE->research_rank_has_qos = true;
+        }
       }
     }
     c.priority = prio;

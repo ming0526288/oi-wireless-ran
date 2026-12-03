@@ -66,21 +66,31 @@ static void step4_probe_budget(uint32_t deferred, uint32_t granted)
 
 /* Numeric event types are shared with the Step 5 trace reader. */
 enum ul_mac_opt_event {
-  UL_CPU_NS = 12, UL_PRB_CAP, UL_PROTECTED_GRANT, UL_PROBE_GRANT, UL_PROBE_GATE, UL_SERVICE_GAP
+  UL_CPU_NS = 12, UL_PRB_CAP, UL_PROTECTED_GRANT, UL_PROBE_GRANT, UL_PROBE_GATE, UL_SERVICE_GAP,
+  UL_V2_PROBE_CAP, UL_V2_BSR_AGE, UL_V2_ESTIMATOR
 };
 static enum ul_probe_policy probe_policy;
-static bool ul_debt_prb;
+static unsigned ul_debt_prb;
 static bool ul_opt_trace;
 static unsigned ul_probe_percent;
+static unsigned ul_due_percent;
+static unsigned ul_jitter_percent;
 static unsigned ul_window_scale;
 static unsigned ul_gap_max;
 static unsigned ul_debt_alpha_percent;
+static unsigned ul_age_alpha_percent;
 static unsigned ul_cpu_sample;
+
+bool nr_ul_mac_v2_active(void)
+{
+  return probe_policy >= UL_PROBE_FAIR_RR_V2 || ul_debt_prb == 2;
+}
 
 __attribute__((noinline, noclone))
 static void step5_ul_observe(uint32_t kind, uint32_t rnti, uint32_t value, uint32_t extra)
 {
-  asm volatile("" : : "r"(kind), "r"(rnti), "r"(value), "r"(extra));
+  // Preserve a separate instruction address from step4_hol_report under identical-code folding.
+  asm volatile("nop" : : "r"(kind), "r"(rnti), "r"(value), "r"(extra));
 }
 
 static bool step4_decode_hol(NR_UE_info_t *ue, const uint8_t *ce, size_t len,
@@ -514,9 +524,12 @@ static int nr_process_mac_pdu(instance_t module_idP,
               module_idP,
               mac_len);
         UE->mac_stats.ul.lc_bytes[rx_lcid] += mac_len;
-        if (probe_policy == UL_PROBE_BUDGET_AWARE && mac_len > 0 && mac_len + mac_subheader_len <= pdu_len) {
+        if (mac_len > 0 && mac_len + mac_subheader_len <= pdu_len) {
           const unsigned slots = nr_slots_per_frame[UE->current_UL_BWP.scs];
-          ul_record_data(&UE->ul_mac_opt, frameP * slots + slot, MAX_FRAME_NUMBER * slots);
+          if (probe_policy == UL_PROBE_BUDGET_AWARE)
+            ul_record_data(&UE->ul_mac_opt, frameP * slots + slot, MAX_FRAME_NUMBER * slots);
+          else if (probe_policy >= UL_PROBE_FAIR_RR_V2)
+            ul_record_data_v2(&UE->ul_mac_opt, frameP * slots + slot, MAX_FRAME_NUMBER * slots, mac_len);
         }
 
 
@@ -1827,16 +1840,16 @@ static unsigned ul_env_uint(const char *name, unsigned fallback, unsigned low, u
 static void init_ul_probe_policy(void)
 {
   const char *policy = getenv("OAI_RESEARCH_PROBE_POLICY");
-  const char *const policies[] = {"legacy", "residual", "fair_rr", "budget_aware"};
+  const char *const policies[] = {"legacy", "residual", "fair_rr", "budget_aware", "fair_rr_v2", "budget_v2"};
   if (!policy)
     policy = policies[UL_PROBE_LEGACY];
   unsigned index = 0;
   while (index < sizeof(policies) / sizeof(policies[0]) && strcmp(policy, policies[index]) != 0)
     ++index;
   AssertFatal(index < sizeof(policies) / sizeof(policies[0]),
-              "OAI_RESEARCH_PROBE_POLICY must be legacy, residual, fair_rr or budget_aware\n");
+              "OAI_RESEARCH_PROBE_POLICY must be legacy, residual, fair_rr, budget_aware, fair_rr_v2 or budget_v2\n");
   probe_policy = index;
-  ul_debt_prb = ul_env_uint("OAI_RESEARCH_UL_DEBT_PRB", 0, 0, 1);
+  ul_debt_prb = ul_env_uint("OAI_RESEARCH_UL_DEBT_PRB", 0, 0, 2);
   ul_opt_trace = ul_env_uint("OAI_RESEARCH_UL_OPT_TRACE", 0, 0, 1);
   ul_probe_percent = ul_env_uint("OAI_RESEARCH_UL_PROBE_PCT", 25, 0, 100);
   ul_window_scale = ul_env_uint("OAI_RESEARCH_UL_WINDOW_SCALE", 2, 1, 8);
@@ -1845,26 +1858,16 @@ static void init_ul_probe_policy(void)
   ul_cpu_sample = ul_env_uint("OAI_RESEARCH_UL_CPU_SAMPLE", 0, 0, 4096);
   AssertFatal(!ul_debt_prb || quest_scheduler() == RESEARCH_UL_PF,
               "OAI_RESEARCH_UL_DEBT_PRB requires PF\n");
-  LOG_I(NR_MAC, "[UL probe] policy=%s debt_prb=%d budget=%u%% window_scale=%u gap_max=%u alpha_pct=%u cpu_sample=%u\n",
-        policy, ul_debt_prb, ul_probe_percent, ul_window_scale, ul_gap_max, ul_debt_alpha_percent, ul_cpu_sample);
-}
-
-static int find_residual_probe_rbs(const uint16_t *mask, int bwp_size, int min_rb, uint16_t symbols)
-{
-  if (min_rb <= 0 || symbols == 0)
-    return -1;
-
-  // Keep the same end boundary as the original minimum-grant allocator.
-  int consecutive = 0;
-  for (int rb = 0; rb + 1 < bwp_size; rb++) {
-    if ((mask[rb] & symbols) != symbols) {
-      consecutive = 0;
-      continue;
-    }
-    if (++consecutive == min_rb)
-      return rb - min_rb + 1;
+  if (nr_ul_mac_v2_active()) {
+    AssertFatal(!quest_private_hol(), "UL MAC V2 requires standard BSR (OAI_QUEST_HOL_BSR=0)\n");
+    ul_due_percent = ul_env_uint("OAI_RESEARCH_UL_DUE_PCT", 80, 0, 100);
+    ul_jitter_percent = ul_env_uint("OAI_RESEARCH_UL_JITTER_PCT", 25, 10, 80);
+    ul_age_alpha_percent = ul_env_uint("OAI_RESEARCH_UL_AGE_ALPHA_PCT_PER_MS", 4, 0, 20);
+    LOG_I(NR_MAC, "[UL V2] due_budget=%u%% jitter_limit=%u%% age_alpha=%u%%/ms\n",
+          ul_due_percent, ul_jitter_percent, ul_age_alpha_percent);
   }
-  return -1;
+  LOG_I(NR_MAC, "[UL probe] policy=%s debt_prb=%u budget=%u%% window_scale=%u gap_max=%u alpha_pct=%u cpu_sample=%u\n",
+        policy, ul_debt_prb, ul_probe_percent, ul_window_scale, ul_gap_max, ul_debt_alpha_percent, ul_cpu_sample);
 }
 
 static bool allocate_minimum_ul_grant(gNB_MAC_INST *nrmac,
@@ -1993,13 +1996,18 @@ static void pf_ul(module_id_t module_id,
   
   struct ul_mac_opt_cell *cell = &nrmac->ul_mac_opt;
   const bool budgeted = probe_policy == UL_PROBE_BUDGET_AWARE;
+  const bool budget_v2 = probe_policy == UL_PROBE_BUDGET_V2;
+  const bool probe_v2 = probe_policy >= UL_PROBE_FAIR_RR_V2;
+  const bool debt_v2 = ul_debt_prb == 2;
   const bool fair = probe_policy >= UL_PROBE_FAIR_RR;
   const bool defer_idle_ul_probes = probe_policy != UL_PROBE_LEGACY;
   const bool trace_candidates = ul_opt_trace || quest_private_hol();
   struct timespec cpu_start;
   const bool time_cpu = ul_cpu_sample && cell->cpu_round++ % ul_cpu_sample == 0
                         && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start) == 0;
-  if (budgeted)
+  if (budget_v2)
+    ul_budget_next_round_v2(cell, max_num_ue, ul_probe_percent, ul_due_percent);
+  else if (budgeted)
     ul_budget_next_round(cell, max_num_ue, ul_probe_percent);
 
   const int min_rb = nrmac->min_grant_prb;
@@ -2007,12 +2015,14 @@ static void pf_ul(module_id_t module_id,
   UEsched_t UE_sched[MAX_MOBILES_PER_GNB] = {0};
   NR_UE_info_t *deferred_probes[MAX_MOBILES_PER_GNB];
   unsigned deferred_indices[MAX_MOBILES_PER_GNB];
+  enum ul_probe_window deferred_windows[MAX_MOBILES_PER_GNB];
   struct ul_mac_opt_rank probe_ranks[MAX_MOBILES_PER_GNB];
   struct ul_mac_opt_rank ranks[MAX_MOBILES_PER_GNB];
   struct ul_mac_opt_rank scratch[MAX_MOBILES_PER_GNB];
   int small_waiting = 0;
   unsigned outside_window = 0;
   int deferred_count = 0;
+  bool admitted_probe = false;
   int remainUEs = max_num_ue;
   int curUE=0;
   int ue_index = 0;
@@ -2038,6 +2048,8 @@ static void pf_ul(module_id_t module_id,
 
     const int B = max(0, sched_ctrl->estimated_ul_buffer - sched_ctrl->sched_ul_bytes);
     struct ul_mac_opt_ue *opt = &UE->ul_mac_opt;
+    const unsigned slots = nr_slots_per_frame[current_BWP->scs];
+    const double age_ms = debt_v2 ? ul_bsr_age_ms(opt, B > 0 || sched_ctrl->SR, frame * slots + slot, slots) : 0;
     const uint32_t previous_gap = opt->service_gap;
     if (ul_debt_prb)
       opt->service_gap = B > 0 ? ul_wait_next(previous_gap) : 0;
@@ -2106,20 +2118,25 @@ static void pf_ul(module_id_t module_id,
     if (B == 0 && do_sched) {
       if (defer_idle_ul_probes && !sched_ctrl->SR) {
         enum ul_probe_window window = UL_WINDOW_FALLBACK;
-        if (budgeted) {
-          const unsigned slots = nr_slots_per_frame[current_BWP->scs];
+        if (budgeted || budget_v2) {
           const unsigned tick = sched_pusch->frame * slots + sched_pusch->slot;
-          window = ul_arrival_window(opt, tick, MAX_FRAME_NUMBER * slots, ul_window_scale);
+          window = budget_v2 ? ul_arrival_window_v2(opt, tick, MAX_FRAME_NUMBER * slots, ul_window_scale, ul_jitter_percent)
+                             : ul_arrival_window(opt, tick, MAX_FRAME_NUMBER * slots, ul_window_scale);
+          if (budget_v2 && ul_opt_trace && time_cpu && opt->interval_samples >= UL_INTERVAL_SAMPLES)
+            step5_ul_observe(UL_V2_ESTIMATOR, UE->rnti, (uint32_t)(opt->interval * 1000),
+                             ((uint32_t)(opt->jitter * 1000) << 2) | window);
         }
         if (window == UL_WINDOW_OUTSIDE) {
           outside_window++;
         } else {
           if (fair) {
             deferred_indices[deferred_count] = ue_index - 1;
-            const uint64_t key = ul_probe_key(opt->probe_wait, window, ue_index - 1,
-                                              cell->probe_cursor, MAX_MOBILES_PER_GNB);
+            const uint64_t key = probe_v2 ? ul_probe_key_v2(opt, window, ue_index - 1, cell->probe_cursor, MAX_MOBILES_PER_GNB)
+                                          : ul_probe_key(opt->probe_wait, window, ue_index - 1, cell->probe_cursor, MAX_MOBILES_PER_GNB);
             probe_ranks[deferred_count] = (struct ul_mac_opt_rank){key, deferred_count};
           }
+          admitted_probe |= budget_v2 ? ul_probe_admitted(cell, window) : !budgeted || cell->budget_used < cell->budget_limit;
+          deferred_windows[deferred_count] = window;
           deferred_probes[deferred_count++] = UE;
         }
       } else if (allocate_minimum_ul_grant(nrmac, scc, frame, slot, UE, rballoc_mask, &n_rb_sched, false)) {
@@ -2147,7 +2164,10 @@ static void pf_ul(module_id_t module_id,
           tbs,
           coeff_ue);
     if (ul_debt_prb) {
-      ranks[curUE] = (struct ul_mac_opt_rank){ul_debt_key(coeff_ue, previous_gap, ul_gap_max, ul_debt_alpha_percent), curUE};
+      const uint64_t rank = debt_v2 ? ul_debt_key_v2(coeff_ue, age_ms, previous_gap, ul_gap_max,
+                                                   ul_debt_alpha_percent, ul_age_alpha_percent)
+                                    : ul_debt_key(coeff_ue, previous_gap, ul_gap_max, ul_debt_alpha_percent);
+      ranks[curUE] = (struct ul_mac_opt_rank){rank, curUE};
       small_waiting += B <= UL_SMALL_BYTES;
     }
     UE_sched[curUE].coef=coeff_ue;
@@ -2235,6 +2255,9 @@ static void pf_ul(module_id_t module_id,
     const uint16_t original_max_rb = max_rbSize;
     if (ul_debt_prb)
       max_rbSize = ul_shared_prb_limit(max_rbSize, min_rb, remainUEs, B, small_waiting > 0);
+    if (debt_v2 && small_waiting == 0)
+      max_rbSize = ul_probe_prb_limit(max_rbSize, bwpSize, min_rb, remainUEs, B, admitted_probe);
+    const bool probe_capped = debt_v2 && small_waiting == 0 && max_rbSize < original_max_rb;
     const bool capped = max_rbSize < original_max_rb;
     const uint16_t prb_limit = max_rbSize;
     /* adjust rbSize and MCS according to PHR and BPRE */
@@ -2300,10 +2323,17 @@ static void pf_ul(module_id_t module_id,
           step5_ul_observe(UL_SERVICE_GAP, ue->rnti, missed, B);
         if (capped)
           step5_ul_observe(UL_PRB_CAP, ue->rnti, sched_pusch->rbSize, prb_limit);
+        if (probe_capped)
+          step5_ul_observe(UL_V2_PROBE_CAP, ue->rnti, sched_pusch->rbSize, sched_pusch->tb_size);
+        if (debt_v2) {
+          const unsigned slots = nr_slots_per_frame[current_BWP->scs];
+          const double age_ms = ul_bsr_age_ms(&ue->ul_mac_opt, true, frame * slots + slot, slots);
+          step5_ul_observe(UL_V2_BSR_AGE, ue->rnti, (uint32_t)(age_ms * 1000), missed);
+        }
         if (capped_large && B <= UL_SMALL_BYTES)
           step5_ul_observe(UL_PROTECTED_GRANT, ue->rnti, sched_pusch->rbSize, sched_pusch->tb_size);
       }
-      capped_large |= capped;
+      capped_large |= capped && !probe_capped;
     }
     /* reduce max_num_ue once we are sure UE can be allocated, i.e., has CCE */
     remainUEs--;
@@ -2319,14 +2349,21 @@ static void pf_ul(module_id_t module_id,
       break;
     }
     const unsigned index = fair ? probe_ranks[i].index : i;
+    const enum ul_probe_window window = deferred_windows[index];
+    if (budget_v2 && !ul_probe_admitted(cell, window)) {
+      budget_suppressed++;
+      continue;
+    }
     NR_UE_info_t *ue = deferred_probes[index];
     if (allocate_minimum_ul_grant(nrmac, scc, frame, slot, ue, rballoc_mask, &n_rb_sched, true)) {
       remainUEs--;
-      if (budgeted)
+      if ((budgeted || budget_v2) && !(budget_v2 && window == UL_WINDOW_DUE))
         cell->budget_used++;
+      if (budget_v2 && window == UL_WINDOW_DUE)
+        cell->due_used++;
       if (ul_opt_trace)
         step5_ul_observe(UL_PROBE_GRANT, ue->rnti, ue->ul_mac_opt.probe_wait,
-                         budgeted && (probe_ranks[i].key >> 48));
+                         (budgeted || budget_v2) && window == UL_WINDOW_DUE);
       if (fair) {
         ue->ul_mac_opt.probe_wait = 0;
         cell->probe_cursor = (deferred_indices[index] + 1) % MAX_MOBILES_PER_GNB;
