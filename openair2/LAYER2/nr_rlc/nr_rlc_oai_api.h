@@ -67,3 +67,6 @@ void nr_rlc_activate_srb0(int ue_id,
                           void (*send_initial_ul_rrc_message)(int rnti, const uint8_t *sdu, sdu_size_t sdu_len, void *data));
 
 bool nr_rlc_get_statistics(int ue_id, int srb_flag, int rb_id, nr_rlc_statistics_t *out);
+
+/* Experimental locked HOL query, ue_id has the same meaning as mac_rlc_data_req. */
+uint32_t mac_rlc_quest_hol_us(uint16_t ue_id, logical_chan_id_t lcid);

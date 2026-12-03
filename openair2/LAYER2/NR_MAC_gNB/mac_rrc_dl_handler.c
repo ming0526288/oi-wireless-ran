@@ -31,6 +31,7 @@
 
 #include "uper_decoder.h"
 #include "uper_encoder.h"
+#include "nr_quest_metric.h"
 
 // Standarized 5QI values and Default Priority levels as mentioned in 3GPP TS 23.501 Table 5.7.4-1
 const uint64_t qos_fiveqi[26] = {1, 2, 3, 4, 65, 66, 67, 71, 72, 73, 74, 76, 5, 6, 7, 8, 9, 69, 70, 79, 80, 82, 83, 84, 85, 86};
@@ -234,6 +235,14 @@ static int handle_ue_context_drbs_setup(NR_UE_info_t *UE,
     for (int q = 0; q < drb->drb_info.flows_to_be_setup_length; ++q) {
       c.qos_config[q] = get_qos_config(&drb->drb_info.flows_mapped_to_drb[q].qos_params.qos_characteristics);
       prio = min(prio, c.qos_config[q].priority);
+      if (quest_private_hol()) {
+        const NR_QoS_config_t *qos = &c.qos_config[q];
+        LOG_I(NR_MAC, "Step4 profile RNTI %04x DRB %d 5QI %d priority %d PDB_us %d\n",
+              UE->rnti, drb->drb_id, qos->fiveQI, qos->priority, RESEARCH_PDB_US);
+        AssertFatal(qos->fiveQI == RESEARCH_5QI && qos->priority == RESEARCH_PRIORITY,
+                    "Step4 requires a common 5QI 9 bearer and priority 90\n");
+        UE->research_rank_has_qos = true;
+      }
     }
     c.priority = prio;
     nr_mac_add_lcid(&UE->UE_sched_ctrl, &c);

@@ -1,3 +1,4 @@
+#include "common/utils/quest_config.h"
 /*
  * Licensed to the OpenAirInterface (OAI) Software Alliance under one or more
  * contributor license agreements.  See the NOTICE file distributed with
@@ -264,4 +265,24 @@ void nr_rlc_entity_am_reconfigure(nr_rlc_entity_t *_entity,
   entity->max_retx_threshold = max_retx_threshold;
   if (sn_field_length)
     entity->sn_field_length = *sn_field_length;
+}
+
+/* Persistent SDU timestamp survives segmentation/retransmission. Same queue
+ * selection as get_stats, with MONOTONIC duration rather than wall-clock stats. */
+uint32_t nr_rlc_entity_quest_hol_us(nr_rlc_entity_t *entity)
+{
+  if (!entity || !quest_private_hol()) return 0;
+  nr_rlc_sdu_segment_t *head;
+  if (entity->stats.mode == NR_RLC_AM) {
+    nr_rlc_entity_am_t *am = (nr_rlc_entity_am_t *)entity;
+    head = am->retransmit_list ? am->retransmit_list : am->tx_list;
+  } else if (entity->stats.mode == NR_RLC_UM) {
+    head = ((nr_rlc_entity_um_t *)entity)->tx_list;
+  } else {
+    head = ((nr_rlc_entity_tm_t *)entity)->tx_list;
+  }
+  if (!head || !head->sdu->quest_arrival_us) return 0;
+  uint64_t now = quest_monotonic_us();
+  uint64_t age = now >= head->sdu->quest_arrival_us ? now - head->sdu->quest_arrival_us : 0;
+  return age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
 }

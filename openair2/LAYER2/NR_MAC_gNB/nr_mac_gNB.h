@@ -725,6 +725,8 @@ typedef struct {
   uint8_t UE_beam_index;
   bool Msg4_ACKed;
   float ul_thr_ue;
+  uint32_t quest_hol_us;
+  bool research_rank_has_qos;
   float dl_thr_ue;
   long pdsch_HARQ_ACK_Codebook;
 } NR_UE_info_t;

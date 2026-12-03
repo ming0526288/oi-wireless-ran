@@ -1192,3 +1192,13 @@ void nr_rlc_srb_recv_sdu(const int ue_id, const logical_chan_id_t channel_id, un
 
   nr_rlc_manager_unlock(nr_rlc_ue_manager);
 }
+
+uint32_t mac_rlc_quest_hol_us(uint16_t ue_id, logical_chan_id_t lcid)
+{
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
+  nr_rlc_entity_t *rb = ue ? get_rlc_entity_from_lcid(ue, lcid) : NULL;
+  uint32_t hol = rb ? nr_rlc_entity_quest_hol_us(rb) : 0;
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+  return hol;
+}

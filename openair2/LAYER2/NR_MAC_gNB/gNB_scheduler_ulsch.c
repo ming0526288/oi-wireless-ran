@@ -41,6 +41,38 @@
 #include "LAYER2/NR_MAC_COMMON/nr_mac_extern.h"
 #include "LAYER2/nr_rlc/nr_rlc_oai_api.h"
 #include "LAYER2/RLC/rlc.h"
+#include "nr_quest_metric.h"
+#include "LAYER2/NR_MAC_COMMON/nr_quest_hol.h"
+
+/* Uprobe attachment points. The same observations execute in every mode. */
+__attribute__((noinline, noclone))
+static void step4_hol_report(uint32_t rnti, uint32_t frame, uint32_t slot, uint32_t hol_us)
+{
+  asm volatile("" : : "r"(rnti), "r"(frame), "r"(slot), "r"(hol_us));
+}
+
+__attribute__((noinline, noclone))
+static void step4_ul_candidate(uint32_t rnti, int remaining, int backlog, uint32_t hol_us)
+{
+  asm volatile("" : : "r"(rnti), "r"(remaining), "r"(backlog), "r"(hol_us));
+}
+
+__attribute__((noinline, noclone))
+static void step4_probe_budget(uint32_t deferred, uint32_t granted)
+{
+  asm volatile("" : : "r"(deferred), "r"(granted));
+}
+
+static bool step4_decode_hol(NR_UE_info_t *ue, const uint8_t *ce, size_t len,
+                             bool short_bsr, uint32_t frame, uint32_t slot)
+{
+  if (!quest_private_hol())
+    return true;
+  if (!quest_bsr_decode(ce, len, short_bsr, &ue->quest_hol_us))
+    return false;
+  step4_hol_report(ue->rnti, frame, slot, ue->quest_hol_us);
+  return true;
+}
 
 //#define SRS_IND_DEBUG
 
@@ -252,14 +284,16 @@ static int nr_process_mac_pdu(instance_t module_idP,
       case UL_SCH_LCID_S_TRUNCATED_BSR:
         //38.321 section 6.1.3.1
         //fixed length
-        mac_len =1;
-        if (pdu_len < sizeof(NR_BSR_SHORT)) {
+        mac_len = sizeof(NR_BSR_SHORT) + 2 * quest_private_hol();
+        if (pdu_len < mac_subheader_len + mac_len) {
               LOG_E(NR_MAC, "pdu_len %d is invalid (prior to cast of size %ld)\n",
                     pdu_len, sizeof(NR_BSR_SHORT));
               return 0;
         }
         /* Extract short BSR value */
         ce_ptr = &pduP[mac_subheader_len];
+        if (!step4_decode_hol(UE, ce_ptr, mac_len, true, frameP, slot))
+          return 0;
         sched_ctrl->estimated_ul_buffer = estimate_ul_buffer_short_bsr((NR_BSR_SHORT *)ce_ptr);
         LOG_D(NR_MAC, "SHORT BSR at %4d.%2d, est buf %d\n", frameP, slot, sched_ctrl->estimated_ul_buffer);
         break;
@@ -278,6 +312,8 @@ static int nr_process_mac_pdu(instance_t module_idP,
         }
         /* Extract long BSR value */
         ce_ptr = &pduP[mac_subheader_len];
+        if (pdu_len < mac_subheader_len + mac_len || !step4_decode_hol(UE, ce_ptr, mac_len, false, frameP, slot))
+          return 0;
         sched_ctrl->estimated_ul_buffer = estimate_ul_buffer_long_bsr((NR_BSR_LONG *)ce_ptr);
         LOG_D(NR_MAC, "LONG BSR at %4d.%2d, estim buf %d\n", frameP, slot, sched_ctrl->estimated_ul_buffer);
         break;
@@ -1739,12 +1775,15 @@ static bool allocate_ul_retransmission(gNB_MAC_INST *nrmac,
 
 uint32_t ul_pf_tbs[3][29]; // pre-computed, approximate TBS values for PF coefficient
 typedef struct UEsched_s {
-  float coef;
+  double coef;
   NR_UE_info_t * UE;
 } UEsched_t;
 
-static int comparator(const void *p, const void *q) {
-  return ((UEsched_t*)p)->coef < ((UEsched_t*)q)->coef;
+static int comparator(const void *p, const void *q)
+{
+  const UEsched_t *lhs = p;
+  const UEsched_t *rhs = q;
+  return quest_descending(lhs->coef, rhs->coef);
 }
 
 static pthread_once_t ul_probe_policy_once = PTHREAD_ONCE_INIT;
@@ -1911,6 +1950,7 @@ static void pf_ul(module_id_t module_id,
   int remainUEs = max_num_ue;
   int curUE=0;
   int ue_index = 0;
+  const enum research_ul_sched mode = quest_scheduler();
 
   /* Loop UE_list to calculate throughput and coeff */
   UE_iterator(UE_list, UE) {
@@ -2000,7 +2040,13 @@ static void pf_ul(module_id_t module_id,
     /* Create UE_sched for UEs eligibale for new data transmission*/
     /* Calculate coefficient*/
     const uint32_t tbs = ul_pf_tbs[current_BWP->mcs_table][sched_pusch->mcs];
-    float coeff_ue = (float) tbs / UE->ul_thr_ue;
+    const double coeff_ue = quest_metric(UE->research_rank_has_qos ? mode : RESEARCH_UL_PF,
+                                         tbs,
+                                         UE->ul_thr_ue,
+                                         UE->quest_hol_us,
+                                         RESEARCH_PDB_US,
+                                         RESEARCH_PRIORITY,
+                                         RESEARCH_MLWDF_GAMMA);
     LOG_D(NR_MAC, "[UE %04x][%4d.%2d] b %d, ul_thr_ue %f, tbs %d, coeff_ue %f\n",
           UE->rnti,
           frame,
@@ -2014,7 +2060,15 @@ static void pf_ul(module_id_t module_id,
     curUE++;
   }
 
-  qsort(UE_sched, sizeofArray(UE_sched), sizeof(UEsched_t), comparator);
+  if (quest_private_hol()) {
+    for (int i = 0; i < curUE; ++i) {
+      const NR_UE_info_t *ue = UE_sched[i].UE;
+      const NR_UE_sched_ctrl_t *control = &ue->UE_sched_ctrl;
+      step4_ul_candidate(ue->rnti, remainUEs,
+                        max(0, control->estimated_ul_buffer - control->sched_ul_bytes), ue->quest_hol_us);
+    }
+  }
+  qsort(UE_sched, curUE, sizeof(UE_sched[0]), comparator);
   UEsched_t *iterator=UE_sched;
 
   /* Loop UE_sched to find max coeff and allocate transmission */
@@ -2142,10 +2196,13 @@ static void pf_ul(module_id_t module_id,
     iterator++;
   }
 
+  const int before_probes = remainUEs;
   for (int i = 0; i < deferred_count && remainUEs > 0 && n_rb_sched >= min_rb; ++i) {
     if (allocate_minimum_ul_grant(nrmac, scc, frame, slot, deferred_probes[i], rballoc_mask, &n_rb_sched, true))
       remainUEs--;
   }
+  if (deferred_count && quest_private_hol())
+    step4_probe_budget(deferred_count, before_probes - remainUEs);
 }
 
 static bool nr_fr1_ulsch_preprocessor(module_id_t module_id, frame_t frame, sub_frame_t slot)

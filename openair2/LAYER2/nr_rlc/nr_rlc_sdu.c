@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "LOG/log.h"
+#include "common/utils/quest_config.h"
 
 nr_rlc_sdu_segment_t *nr_rlc_new_sdu(
     char *buffer, int size,
@@ -35,6 +36,7 @@ nr_rlc_sdu_segment_t *nr_rlc_new_sdu(
   if (sdu == NULL || ret == NULL)
     goto oom;
 
+  sdu->quest_arrival_us = quest_private_hol() ? quest_monotonic_us() : 0;
   sdu->ref_count      = 1;
   sdu->sn             = -1;                 /* set later */
   sdu->upper_layer_id = upper_layer_id;

@@ -187,4 +187,6 @@ void nr_rlc_entity_am_reconfigure(nr_rlc_entity_t *_entity,
                                   int max_retx_threshold,
                                   int *sn_field_length);
 
+uint32_t nr_rlc_entity_quest_hol_us(nr_rlc_entity_t *entity);
+
 #endif /* _NR_RLC_ENTITY_H_ */

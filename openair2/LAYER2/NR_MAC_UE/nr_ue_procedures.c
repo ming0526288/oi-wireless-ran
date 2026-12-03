@@ -1,3 +1,5 @@
+#include "common/utils/quest_config.h"
+#include "LAYER2/NR_MAC_COMMON/nr_quest_hol.h"
 /*
  * Licensed to the OpenAirInterface (OAI) Software Alliance under one or more
  * contributor license agreements.  See the NOTICE file distributed with
@@ -3672,7 +3674,8 @@ int nr_write_ce_ulsch_pdu(uint8_t *mac_ce,
                           uint16_t *crnti,
                           NR_BSR_SHORT *truncated_bsr,
                           NR_BSR_SHORT *short_bsr,
-                          NR_BSR_LONG  *long_bsr)
+                          NR_BSR_LONG  *long_bsr,
+                          uint32_t quest_hol_us)
 {
   int      mac_ce_len = 0;
   uint8_t mac_ce_size = 0;
@@ -3817,6 +3820,13 @@ int nr_write_ce_ulsch_pdu(uint8_t *mac_ce,
           ((NR_BSR_LONG *) mac_ce)->Buffer_size0, ((NR_BSR_LONG *) mac_ce)->Buffer_size1, ((NR_BSR_LONG *) mac_ce)->Buffer_size2, ((NR_BSR_LONG *) mac_ce)->Buffer_size3,
           ((NR_BSR_LONG *) mac_ce)->Buffer_size4, ((NR_BSR_LONG *) mac_ce)->Buffer_size5, ((NR_BSR_LONG *) mac_ce)->Buffer_size6, ((NR_BSR_LONG *) mac_ce)->Buffer_size7);
     mac_ce_len += mac_ce_size + sizeof(NR_MAC_SUBHEADER_SHORT);
+    if (quest_private_hol()) mac_pdu_subheader_ptr->L += 2;
+    mac_ce += mac_ce_size;
+  }
+  if ((truncated_bsr || short_bsr || long_bsr) && quest_private_hol()) {
+    /* Caller reserved these two private bytes in both pre/post CE budgets. */
+    if (quest_hol_encode(mac_ce,2,quest_hol_us)!=2) abort();
+    mac_ce_len += 2;
   }
 
   return mac_ce_len;
