@@ -32,6 +32,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "LAYER2/NR_MAC_gNB/mac_proto.h"
 #include "executables/softmodem-common.h"
@@ -61,6 +62,25 @@ __attribute__((noinline, noclone))
 static void step4_probe_budget(uint32_t deferred, uint32_t granted)
 {
   asm volatile("" : : "r"(deferred), "r"(granted));
+}
+
+/* Numeric event types are shared with the Step 5 trace reader. */
+enum ul_mac_opt_event {
+  UL_CPU_NS = 12, UL_PRB_CAP, UL_PROTECTED_GRANT, UL_PROBE_GRANT, UL_PROBE_GATE, UL_SERVICE_GAP
+};
+static enum ul_probe_policy probe_policy;
+static bool ul_debt_prb;
+static bool ul_opt_trace;
+static unsigned ul_probe_percent;
+static unsigned ul_window_scale;
+static unsigned ul_gap_max;
+static unsigned ul_debt_alpha_percent;
+static unsigned ul_cpu_sample;
+
+__attribute__((noinline, noclone))
+static void step5_ul_observe(uint32_t kind, uint32_t rnti, uint32_t value, uint32_t extra)
+{
+  asm volatile("" : : "r"(kind), "r"(rnti), "r"(value), "r"(extra));
 }
 
 static bool step4_decode_hol(NR_UE_info_t *ue, const uint8_t *ce, size_t len,
@@ -494,6 +514,11 @@ static int nr_process_mac_pdu(instance_t module_idP,
               module_idP,
               mac_len);
         UE->mac_stats.ul.lc_bytes[rx_lcid] += mac_len;
+        if (probe_policy == UL_PROBE_BUDGET_AWARE && mac_len > 0 && mac_len + mac_subheader_len <= pdu_len) {
+          const unsigned slots = nr_slots_per_frame[UE->current_UL_BWP.scs];
+          ul_record_data(&UE->ul_mac_opt, frameP * slots + slot, MAX_FRAME_NUMBER * slots);
+        }
+
 
         mac_rlc_data_ind(module_idP,
                          UE->rnti,
@@ -1787,17 +1812,41 @@ static int comparator(const void *p, const void *q)
 }
 
 static pthread_once_t ul_probe_policy_once = PTHREAD_ONCE_INIT;
-static bool defer_idle_ul_probes;
+static unsigned ul_env_uint(const char *name, unsigned fallback, unsigned low, unsigned high)
+{
+  const char *setting = getenv(name);
+  if (!setting)
+    return fallback;
+  char *end;
+  const unsigned long value = strtoul(setting, &end, 10);
+  AssertFatal(setting != end && *end == 0 && value >= low && value <= high,
+              "%s must be an integer between %u and %u\n", name, low, high);
+  return value;
+}
 
 static void init_ul_probe_policy(void)
 {
   const char *policy = getenv("OAI_RESEARCH_PROBE_POLICY");
-  if (policy == NULL)
-    policy = "legacy";
-  AssertFatal(strcmp(policy, "legacy") == 0 || strcmp(policy, "residual") == 0,
-              "OAI_RESEARCH_PROBE_POLICY must be legacy or residual\n");
-  defer_idle_ul_probes = strcmp(policy, "residual") == 0;
-  LOG_I(NR_MAC, "[UL probe] policy=%s\n", policy);
+  const char *const policies[] = {"legacy", "residual", "fair_rr", "budget_aware"};
+  if (!policy)
+    policy = policies[UL_PROBE_LEGACY];
+  unsigned index = 0;
+  while (index < sizeof(policies) / sizeof(policies[0]) && strcmp(policy, policies[index]) != 0)
+    ++index;
+  AssertFatal(index < sizeof(policies) / sizeof(policies[0]),
+              "OAI_RESEARCH_PROBE_POLICY must be legacy, residual, fair_rr or budget_aware\n");
+  probe_policy = index;
+  ul_debt_prb = ul_env_uint("OAI_RESEARCH_UL_DEBT_PRB", 0, 0, 1);
+  ul_opt_trace = ul_env_uint("OAI_RESEARCH_UL_OPT_TRACE", 0, 0, 1);
+  ul_probe_percent = ul_env_uint("OAI_RESEARCH_UL_PROBE_PCT", 25, 0, 100);
+  ul_window_scale = ul_env_uint("OAI_RESEARCH_UL_WINDOW_SCALE", 2, 1, 8);
+  ul_gap_max = ul_env_uint("OAI_RESEARCH_UL_GAP_MAX", 4, 1, 1024);
+  ul_debt_alpha_percent = ul_env_uint("OAI_RESEARCH_UL_DEBT_ALPHA_PCT", 50, 0, 1000);
+  ul_cpu_sample = ul_env_uint("OAI_RESEARCH_UL_CPU_SAMPLE", 0, 0, 4096);
+  AssertFatal(!ul_debt_prb || quest_scheduler() == RESEARCH_UL_PF,
+              "OAI_RESEARCH_UL_DEBT_PRB requires PF\n");
+  LOG_I(NR_MAC, "[UL probe] policy=%s debt_prb=%d budget=%u%% window_scale=%u gap_max=%u alpha_pct=%u cpu_sample=%u\n",
+        policy, ul_debt_prb, ul_probe_percent, ul_window_scale, ul_gap_max, ul_debt_alpha_percent, ul_cpu_sample);
 }
 
 static int find_residual_probe_rbs(const uint16_t *mask, int bwp_size, int min_rb, uint16_t symbols)
@@ -1942,10 +1991,27 @@ static void pf_ul(module_id_t module_id,
   gNB_MAC_INST *nrmac = RC.nrmac[module_id];
   NR_ServingCellConfigCommon_t *scc = nrmac->common_channels[CC_id].ServingCellConfigCommon;
   
+  struct ul_mac_opt_cell *cell = &nrmac->ul_mac_opt;
+  const bool budgeted = probe_policy == UL_PROBE_BUDGET_AWARE;
+  const bool fair = probe_policy >= UL_PROBE_FAIR_RR;
+  const bool defer_idle_ul_probes = probe_policy != UL_PROBE_LEGACY;
+  const bool trace_candidates = ul_opt_trace || quest_private_hol();
+  struct timespec cpu_start;
+  const bool time_cpu = ul_cpu_sample && cell->cpu_round++ % ul_cpu_sample == 0
+                        && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start) == 0;
+  if (budgeted)
+    ul_budget_next_round(cell, max_num_ue, ul_probe_percent);
+
   const int min_rb = nrmac->min_grant_prb;
   // UEs that could be scheduled
   UEsched_t UE_sched[MAX_MOBILES_PER_GNB] = {0};
   NR_UE_info_t *deferred_probes[MAX_MOBILES_PER_GNB];
+  unsigned deferred_indices[MAX_MOBILES_PER_GNB];
+  struct ul_mac_opt_rank probe_ranks[MAX_MOBILES_PER_GNB];
+  struct ul_mac_opt_rank ranks[MAX_MOBILES_PER_GNB];
+  struct ul_mac_opt_rank scratch[MAX_MOBILES_PER_GNB];
+  int small_waiting = 0;
+  unsigned outside_window = 0;
   int deferred_count = 0;
   int remainUEs = max_num_ue;
   int curUE=0;
@@ -1970,7 +2036,14 @@ static void pf_ul(module_id_t module_id,
     const uint32_t b = stats->current_bytes;
     UE->ul_thr_ue = (1 - a) * UE->ul_thr_ue + a * b;
 
-    if(remainUEs == 0)
+    const int B = max(0, sched_ctrl->estimated_ul_buffer - sched_ctrl->sched_ul_bytes);
+    struct ul_mac_opt_ue *opt = &UE->ul_mac_opt;
+    const uint32_t previous_gap = opt->service_gap;
+    if (ul_debt_prb)
+      opt->service_gap = B > 0 ? ul_wait_next(previous_gap) : 0;
+    if (fair && B == 0 && !sched_ctrl->SR && sched_ctrl->retrans_ul_harq.head < 0)
+      opt->probe_wait = ul_wait_next(opt->probe_wait);
+    if (remainUEs == 0)
       continue;
 
     /* Check if retransmission is necessary */
@@ -1989,6 +2062,9 @@ static void pf_ul(module_id_t module_id,
       }
       else LOG_D(NR_MAC,"%4d.%2d UL Retransmission UE RNTI %04x to be allocated, max_num_ue %d\n",frame,slot,UE->rnti,max_num_ue);
 
+      /* A successful retransmission consumes a service opportunity as well. */
+      if (ul_debt_prb)
+        opt->service_gap = 0;
       /* reduce max_num_ue once we are sure UE can be allocated, i.e., has CCE */
       remainUEs--;
       continue;
@@ -2005,7 +2081,6 @@ static void pf_ul(module_id_t module_id,
       continue;
     }
 
-    const int B = max(0, sched_ctrl->estimated_ul_buffer - sched_ctrl->sched_ul_bytes);
     /* preprocessor computed sched_frame/sched_slot */
     const bool do_sched = nr_UE_is_to_be_scheduled(scc, 0, UE, sched_pusch->frame, sched_pusch->slot, nrmac->ulsch_max_frame_inactivity);
      LOG_D(NR_MAC,"pf_ul: do_sched UE %04x => %s\n",UE->rnti,do_sched ? "yes" : "no");
@@ -2030,7 +2105,23 @@ static void pf_ul(module_id_t module_id,
     /* Give an SR its minimum grant immediately. Pure idle probes can wait. */
     if (B == 0 && do_sched) {
       if (defer_idle_ul_probes && !sched_ctrl->SR) {
-        deferred_probes[deferred_count++] = UE;
+        enum ul_probe_window window = UL_WINDOW_FALLBACK;
+        if (budgeted) {
+          const unsigned slots = nr_slots_per_frame[current_BWP->scs];
+          const unsigned tick = sched_pusch->frame * slots + sched_pusch->slot;
+          window = ul_arrival_window(opt, tick, MAX_FRAME_NUMBER * slots, ul_window_scale);
+        }
+        if (window == UL_WINDOW_OUTSIDE) {
+          outside_window++;
+        } else {
+          if (fair) {
+            deferred_indices[deferred_count] = ue_index - 1;
+            const uint64_t key = ul_probe_key(opt->probe_wait, window, ue_index - 1,
+                                              cell->probe_cursor, MAX_MOBILES_PER_GNB);
+            probe_ranks[deferred_count] = (struct ul_mac_opt_rank){key, deferred_count};
+          }
+          deferred_probes[deferred_count++] = UE;
+        }
       } else if (allocate_minimum_ul_grant(nrmac, scc, frame, slot, UE, rballoc_mask, &n_rb_sched, false)) {
         remainUEs--;
       }
@@ -2055,12 +2146,16 @@ static void pf_ul(module_id_t module_id,
           UE->ul_thr_ue,
           tbs,
           coeff_ue);
+    if (ul_debt_prb) {
+      ranks[curUE] = (struct ul_mac_opt_rank){ul_debt_key(coeff_ue, previous_gap, ul_gap_max, ul_debt_alpha_percent), curUE};
+      small_waiting += B <= UL_SMALL_BYTES;
+    }
     UE_sched[curUE].coef=coeff_ue;
     UE_sched[curUE].UE=UE;
     curUE++;
   }
 
-  if (quest_private_hol()) {
+  if (trace_candidates) {
     for (int i = 0; i < curUE; ++i) {
       const NR_UE_info_t *ue = UE_sched[i].UE;
       const NR_UE_sched_ctrl_t *control = &ue->UE_sched_ctrl;
@@ -2068,15 +2163,20 @@ static void pf_ul(module_id_t module_id,
                         max(0, control->estimated_ul_buffer - control->sched_ul_bytes), ue->quest_hol_us);
     }
   }
-  qsort(UE_sched, curUE, sizeof(UE_sched[0]), comparator);
-  UEsched_t *iterator=UE_sched;
+  if (ul_debt_prb)
+    ul_sort_ranks(ranks, scratch, curUE);
+  else
+    qsort(UE_sched, curUE, sizeof(UE_sched[0]), comparator);
 
-  /* Loop UE_sched to find max coeff and allocate transmission */
-  while (remainUEs > 0 && n_rb_sched >= min_rb && iterator->UE != NULL) {
-
-    NR_UE_sched_ctrl_t *sched_ctrl = &iterator->UE->UE_sched_ctrl;
+  bool capped_large = false;
+  for (int i = 0; i < curUE && remainUEs > 0 && n_rb_sched >= min_rb; ++i) {
+    NR_UE_info_t *ue = UE_sched[ul_debt_prb ? ranks[i].index : i].UE;
+    NR_UE_sched_ctrl_t *sched_ctrl = &ue->UE_sched_ctrl;
+    const int B = cmax(sched_ctrl->estimated_ul_buffer - sched_ctrl->sched_ul_bytes, 0);
+    if (ul_debt_prb && B <= UL_SMALL_BYTES)
+      small_waiting--;
     int CCEIndex = get_cce_index(nrmac,
-                                 CC_id, slot, iterator->UE->rnti,
+                                 CC_id, slot, ue->rnti,
                                  &sched_ctrl->aggregation_level,
                                  sched_ctrl->search_space,
                                  sched_ctrl->coreset,
@@ -2086,15 +2186,14 @@ static void pf_ul(module_id_t module_id,
     if (CCEIndex<0) {
       //if (!(((frame%2) == 0) && ((slot == 1) || (slot == 33))))
       LOG_I(NR_MAC, "[UE %04x][%4d.%2d] no free CCE for UL DCI\n",
-            iterator->UE->rnti,
+            ue->rnti,
             frame,
             slot);
-      iterator++;
       continue;
     }
-    else LOG_D(NR_MAC, "%4d.%2d free CCE for UL DCI UE %04x\n",frame,slot, iterator->UE->rnti);
+    else LOG_D(NR_MAC, "%4d.%2d free CCE for UL DCI UE %04x\n",frame,slot, ue->rnti);
 
-    NR_UE_UL_BWP_t *current_BWP = &iterator->UE->current_UL_BWP;
+    NR_UE_UL_BWP_t *current_BWP = &ue->current_UL_BWP;
 
     NR_sched_pusch_t *sched_pusch = &sched_ctrl->sched_pusch;
 
@@ -2123,19 +2222,21 @@ static void pf_ul(module_id_t module_id,
 
     if (rbStart + min_rb >= bwpSize || max_rbSize < min_rb) {
       LOG_I(NR_MAC, "[UE %04x][%4d.%2d] could not allocate UL data: no resources (rbStart %d, min_rb %d, bwpSize %d)\n",
-            iterator->UE->rnti,
+            ue->rnti,
             frame,
             slot,
             rbStart,
             min_rb,
             bwpSize);
-      iterator++;
       continue;
     } else
-      LOG_D(NR_MAC, "allocating UL data for RNTI %04x (rbStart %d, min_rb %d, max_rbSize %d, bwpSize %d)\n", iterator->UE->rnti, rbStart, min_rb, max_rbSize, bwpSize);
+      LOG_D(NR_MAC, "allocating UL data for RNTI %04x (rbStart %d, min_rb %d, max_rbSize %d, bwpSize %d)\n", ue->rnti, rbStart, min_rb, max_rbSize, bwpSize);
 
-    /* Calculate the current scheduling bytes */
-    const int B = cmax(sched_ctrl->estimated_ul_buffer - sched_ctrl->sched_ul_bytes, 0);
+    const uint16_t original_max_rb = max_rbSize;
+    if (ul_debt_prb)
+      max_rbSize = ul_shared_prb_limit(max_rbSize, min_rb, remainUEs, B, small_waiting > 0);
+    const bool capped = max_rbSize < original_max_rb;
+    const uint16_t prb_limit = max_rbSize;
     /* adjust rbSize and MCS according to PHR and BPRE */
     if(sched_ctrl->pcmax!=0 ||
        sched_ctrl->ph!=0) // verify if the PHR related parameter have been initialized
@@ -2191,18 +2292,58 @@ static void pf_ul(module_id_t module_id,
     for (int rb = 0; rb < sched_ctrl->sched_pusch.rbSize; rb++)
       rballoc_mask[rb + sched_ctrl->sched_pusch.rbStart] ^= slbitmap;
 
+    if (ul_debt_prb) {
+      const unsigned missed = ue->ul_mac_opt.service_gap - 1;
+      ue->ul_mac_opt.service_gap = 0;
+      if (ul_opt_trace) {
+        if (missed > 0)
+          step5_ul_observe(UL_SERVICE_GAP, ue->rnti, missed, B);
+        if (capped)
+          step5_ul_observe(UL_PRB_CAP, ue->rnti, sched_pusch->rbSize, prb_limit);
+        if (capped_large && B <= UL_SMALL_BYTES)
+          step5_ul_observe(UL_PROTECTED_GRANT, ue->rnti, sched_pusch->rbSize, sched_pusch->tb_size);
+      }
+      capped_large |= capped;
+    }
     /* reduce max_num_ue once we are sure UE can be allocated, i.e., has CCE */
     remainUEs--;
-    iterator++;
   }
 
   const int before_probes = remainUEs;
+  if (fair && remainUEs > 0)
+    ul_sort_ranks(probe_ranks, scratch, deferred_count);
+  unsigned budget_suppressed = 0;
   for (int i = 0; i < deferred_count && remainUEs > 0 && n_rb_sched >= min_rb; ++i) {
-    if (allocate_minimum_ul_grant(nrmac, scc, frame, slot, deferred_probes[i], rballoc_mask, &n_rb_sched, true))
+    if (budgeted && cell->budget_used >= cell->budget_limit) {
+      budget_suppressed = deferred_count - i;
+      break;
+    }
+    const unsigned index = fair ? probe_ranks[i].index : i;
+    NR_UE_info_t *ue = deferred_probes[index];
+    if (allocate_minimum_ul_grant(nrmac, scc, frame, slot, ue, rballoc_mask, &n_rb_sched, true)) {
       remainUEs--;
+      if (budgeted)
+        cell->budget_used++;
+      if (ul_opt_trace)
+        step5_ul_observe(UL_PROBE_GRANT, ue->rnti, ue->ul_mac_opt.probe_wait,
+                         budgeted && (probe_ranks[i].key >> 48));
+      if (fair) {
+        ue->ul_mac_opt.probe_wait = 0;
+        cell->probe_cursor = (deferred_indices[index] + 1) % MAX_MOBILES_PER_GNB;
+      }
+    }
   }
-  if (deferred_count && quest_private_hol())
+  if (deferred_count && trace_candidates)
     step4_probe_budget(deferred_count, before_probes - remainUEs);
+  if (ul_opt_trace && (outside_window || budget_suppressed))
+    step5_ul_observe(UL_PROBE_GATE, 0, outside_window, budget_suppressed);
+
+  struct timespec cpu_stop;
+  if (time_cpu && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_stop) == 0) {
+    const uint64_t elapsed = (cpu_stop.tv_sec - cpu_start.tv_sec) * UINT64_C(1000000000)
+                             + cpu_stop.tv_nsec - cpu_start.tv_nsec;
+    step5_ul_observe(UL_CPU_NS, 0, elapsed, 0);
+  }
 }
 
 static bool nr_fr1_ulsch_preprocessor(module_id_t module_id, frame_t frame, sub_frame_t slot)

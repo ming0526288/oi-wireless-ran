@@ -43,6 +43,7 @@
 #include <string.h>
 #include <pthread.h>
 #include "common/utils/ds/seq_arr.h"
+#include "nr_ul_mac_opt.h"
 
 #define NR_SCHED_LOCK(lock)                                        \
   do {                                                             \
@@ -726,6 +727,7 @@ typedef struct {
   bool Msg4_ACKed;
   float ul_thr_ue;
   uint32_t quest_hol_us;
+  struct ul_mac_opt_ue ul_mac_opt;
   bool research_rank_has_qos;
   float dl_thr_ue;
   long pdsch_HARQ_ACK_Codebook;
@@ -758,6 +760,7 @@ typedef struct f1_config_t {
 
 /*! \brief top level eNB MAC structure */
 typedef struct gNB_MAC_INST_s {
+  struct ul_mac_opt_cell ul_mac_opt;
   /// Ethernet parameters for northbound midhaul interface
   eth_params_t                    eth_params_n;
   /// address for F1U to bind, ports in eth_params_n
