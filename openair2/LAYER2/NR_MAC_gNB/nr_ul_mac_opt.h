@@ -11,7 +11,8 @@
 #include <math.h>
 
 enum ul_probe_policy {
-  UL_PROBE_LEGACY, UL_PROBE_RESIDUAL, UL_PROBE_FAIR_RR, UL_PROBE_BUDGET_AWARE, UL_PROBE_FAIR_RR_V2, UL_PROBE_BUDGET_V2
+  UL_PROBE_LEGACY, UL_PROBE_RESIDUAL, UL_PROBE_FAIR_RR, UL_PROBE_BUDGET_AWARE,
+  UL_PROBE_FAIR_RR_V2, UL_PROBE_BUDGET_V2, UL_PROBE_FAIR_RR_V3, UL_PROBE_BUDGET_V3
 };
 
 bool nr_ul_mac_v2_active(void);
@@ -28,7 +29,13 @@ enum {
   UL_RESERVED_PRBS = 18,
   UL_V2_MIN_PAYLOAD = 32,
   UL_V2_DEFAULT_INTERVAL = 32,
-  UL_V2_AGE_CAP_MS = 50
+  UL_V2_AGE_CAP_MS = 50,
+  UL_V3_MIN_FRAG = 16,
+  UL_V3_BURST_MERGE_SLOTS = 20,
+  UL_V3_BURST_SPLIT_HEAD = 136,
+  UL_V3_PROBE_MAX_BYTES = 320,
+  UL_V3_PROBE_MARGIN_BYTES = 16,
+  UL_V3_BURST_SAMPLES = 4
 };
 
 struct ul_mac_opt_ue {
@@ -42,6 +49,14 @@ struct ul_mac_opt_ue {
   bool bsr_active;
   bool bsr_age_saturated;
   uint32_t bsr_start_tick;
+  bool has_sdu;
+  uint32_t burst_start_tick;
+  uint32_t last_sdu_tick;
+  uint32_t burst_bytes;
+  uint32_t last_sdu_bytes;
+  unsigned burst_samples;
+  double burst_ewma;
+  uint16_t cached_probe_rb;
 };
 
 struct ul_mac_opt_cell {
@@ -52,6 +67,7 @@ struct ul_mac_opt_cell {
   unsigned probe_cursor;
   unsigned due_used;
   unsigned due_limit;
+  unsigned dtx_guard_rounds;
 };
 
 struct ul_mac_opt_rank {
@@ -135,6 +151,56 @@ static inline void ul_record_data_v2(struct ul_mac_opt_ue *ue, unsigned tick, un
   }
   if (ue->interval_samples < UL_INTERVAL_SAMPLES)
     ue->interval_samples++;
+}
+
+static inline void ul_finalize_burst_v3(struct ul_mac_opt_ue *ue)
+{
+  if (ue->burst_bytes < UL_V2_MIN_PAYLOAD)
+    return;
+  if (ue->burst_samples == 0) {
+    ue->burst_ewma = ue->burst_bytes;
+  } else {
+    ue->burst_ewma += ((double)ue->burst_bytes - ue->burst_ewma) / 8.0;
+  }
+  if (ue->burst_samples < UL_V3_BURST_SAMPLES)
+    ue->burst_samples++;
+}
+
+static inline void ul_record_data_v3(struct ul_mac_opt_ue *ue, unsigned tick, unsigned cycle, unsigned payload)
+{
+  if (payload < UL_V3_MIN_FRAG)
+    return;
+  if (!ue->has_sdu) {
+    ue->has_sdu = true;
+    ue->burst_start_tick = tick;
+    ue->last_sdu_tick = tick;
+    ue->burst_bytes = payload;
+    ue->last_sdu_bytes = payload;
+    ul_record_data_v2(ue, tick, cycle, payload);
+    return;
+  }
+  const unsigned delta_start = ul_tick_delta(tick, ue->burst_start_tick, cycle);
+  if (delta_start == 0 || (delta_start <= UL_V3_BURST_MERGE_SLOTS && ue->burst_bytes <= UL_V3_BURST_SPLIT_HEAD)) {
+    ue->burst_bytes += payload;
+    ue->last_sdu_tick = tick;
+    ue->last_sdu_bytes = payload;
+    return;
+  }
+  ul_finalize_burst_v3(ue);
+  ue->burst_start_tick = tick;
+  ue->last_sdu_tick = tick;
+  ue->burst_bytes = payload;
+  ue->last_sdu_bytes = payload;
+  ul_record_data_v2(ue, tick, cycle, payload);
+}
+
+static inline uint32_t ul_probe_target_bytes_v3(const struct ul_mac_opt_ue *ue, uint32_t min_rb_tbs)
+{
+  if (ue->burst_samples < UL_V3_BURST_SAMPLES)
+    return 0;
+  if (ue->burst_ewma + 8.0 <= (double)min_rb_tbs || ue->burst_ewma > (double)UL_V3_PROBE_MAX_BYTES)
+    return 0;
+  return (uint32_t)ceil(ue->burst_ewma) + UL_V3_PROBE_MARGIN_BYTES;
 }
 
 static inline enum ul_probe_window ul_arrival_window_v2(const struct ul_mac_opt_ue *ue,
@@ -258,6 +324,21 @@ static inline unsigned ul_probe_prb_limit(unsigned contiguous, unsigned bwp_size
   return contiguous - reserve;
 }
 
+static inline unsigned ul_probe_prb_limit_v3(unsigned contiguous, unsigned bwp_size, unsigned min_prb,
+                                             unsigned req_probe_rb, unsigned guard_prb,
+                                             unsigned seats, int bytes, bool probe_admitted,
+                                             bool dtx_guarded)
+{
+  if (dtx_guarded)
+    return contiguous;
+  const unsigned probe_rb = req_probe_rb > min_prb ? req_probe_rb : min_prb;
+  const unsigned reserve = probe_rb + guard_prb + 1;
+  if (seats < 2 || bytes <= UL_LARGE_BYTES || !probe_admitted || bwp_size <= reserve ||
+      contiguous <= bwp_size - reserve || contiguous < min_prb + reserve)
+    return contiguous;
+  return contiguous - reserve;
+}
+
 static inline int find_residual_probe_rbs(const uint16_t *mask, int bwp_size, int min_rb, uint16_t symbols)
 {
   if (min_rb <= 0 || symbols == 0)
@@ -271,6 +352,23 @@ static inline int find_residual_probe_rbs(const uint16_t *mask, int bwp_size, in
     }
     if (++consecutive == min_rb)
       return rb - min_rb + 1;
+  }
+  return -1;
+}
+
+static inline int find_residual_probe_rbs_high(const uint16_t *mask, int bwp_size, int req_rb, uint16_t symbols)
+{
+  if (req_rb <= 0 || symbols == 0 || bwp_size <= req_rb)
+    return -1;
+  // Scan high-to-low while preserving rbStart + req_rb < bwp_size so residual probes sit away from RB 0.
+  int consecutive = 0;
+  for (int rb = bwp_size - 2; rb >= 0; rb--) {
+    if ((mask[rb] & symbols) != symbols) {
+      consecutive = 0;
+      continue;
+    }
+    if (++consecutive == req_rb)
+      return rb;
   }
   return -1;
 }
